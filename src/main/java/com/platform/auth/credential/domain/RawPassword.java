@@ -21,7 +21,7 @@ public final class RawPassword {
      */
     public static RawPassword of(char[] chars) {
         if (chars == null) {
-            throw new IllegalArgumentException('Raw password must not be null');
+            throw new IllegalArgumentException("Raw password must not be null");
         }
         return new RawPassword(chars);
     }
@@ -46,6 +46,6 @@ public final class RawPassword {
 
     @Override
     public String toString() {
-        return '[REDACTED]';
+        return "[REDACTED]";
     }
 }

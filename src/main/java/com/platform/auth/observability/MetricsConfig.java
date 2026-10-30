@@ -15,12 +15,12 @@ public class MetricsConfig {
 
     @Bean
     public MeterRegistryCustomizer<MeterRegistry> commonTags(
-            @Value('${spring.application.name:auth-service}') String applicationName,
-            @Value('${observability.environment:local}') String environment) {
+            @Value("${spring.application.name:auth-service}") String applicationName,
+            @Value("${observability.environment:local}") String environment) {
         return registry -> registry.config()
                 .commonTags(
-                        'application', applicationName,
-                        'environment', environment
+                        "application", applicationName,
+                        "environment", environment
                 );
     }
 }

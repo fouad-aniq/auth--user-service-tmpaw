@@ -15,7 +15,7 @@ public class TracingConfig {
 
     @Bean
     public Sampler traceSampler(
-            @Value('${management.tracing.sampling.probability:0.1}') double samplingRatio) {
+            @Value("${management.tracing.sampling.probability:0.1}") double samplingRatio) {
         return Sampler.parentBased(Sampler.traceIdRatioBased(samplingRatio));
     }
 }
