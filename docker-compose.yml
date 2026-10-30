@@ -1,0 +1,94 @@
+# =============================================================================
+# Auth & User Service — full Docker environment
+# Services:
+#   auth-service : Spring Boot application (port 8081)
+#   postgres     : PostgreSQL 15 — system of record for auth_schema (Flyway)
+#   redis        : Redis 7 — health/readiness dependency
+#
+# All configuration flows through environment variables; defaults are inline
+# so a plain `docker compose up -d --build` works without any .env file,
+# while `docker compose --env-file .env.docker up -d --build` applies the
+# values from .env.docker.
+# =============================================================================
+name: auth-service-stack
+
+services:
+  # -------------------------------------------------------------------------
+  # Application
+  # -------------------------------------------------------------------------
+  auth-service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: auth-service:0.1.0-SNAPSHOT
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-authdb}
+      DB_USERNAME: ${POSTGRES_USER:-auth}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-auth}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:4200}
+      JAVA_OPTS: ${JAVA_OPTS:--XX:MaxRAMPercentage=75.0}
+    ports:
+      - "${AUTH_SERVICE_HTTP_PORT:-8081}:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - auth-net
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------------
+  # PostgreSQL 15 — system of record (auth_schema applied by Flyway on boot)
+  # -------------------------------------------------------------------------
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-authdb}
+      POSTGRES_USER: ${POSTGRES_USER:-auth}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-auth}
+    ports:
+      # Exposed on a non-default host port for debugging only; the
+      # application connects over the internal Docker network.
+      - "${POSTGRES_EXPOSED_PORT:-15432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-auth} -d ${POSTGRES_DB:-authdb}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    networks:
+      - auth-net
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------------
+  # Redis 7 — health/readiness indicator dependency
+  # -------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_EXPOSED_PORT:-16379}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    networks:
+      - auth-net
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  redis-data:
+
+networks:
+  auth-net:
+    driver: bridge
