@@ -47,7 +47,12 @@ public class UserRepositoryImpl implements UserRepository {
     public User save(User user) {
         Objects.requireNonNull(user, "user must not be null");
         UserJpaEntity entity = userEntityMapper.toEntity(user);
-        UserJpaEntity saved = jpaUserRepository.save(entity);
+        // saveAndFlush (not save): the INSERT must execute inside the caller's
+        // transaction so unique-index violations on the normalized email surface
+        // at this call site — where RegisterUser translates them into the
+        // non-enumerating EmailAlreadyRegisteredException — instead of at
+        // commit time, after the use case can no longer react.
+        UserJpaEntity saved = jpaUserRepository.saveAndFlush(entity);
         return userEntityMapper.toDomain(saved);
     }
 }
