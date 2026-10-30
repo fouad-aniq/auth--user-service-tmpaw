@@ -16,18 +16,21 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * Base stateless Spring Security configuration for the Auth & User Service.
+ * Stateless Spring Security configuration for the Auth &amp; User Service.
  *
- * <p>Deny-by-default posture: only POST /api/auth/register and the actuator
- * health probes (liveness and readiness) are publicly reachable. Every other
- * endpoint requires explicit authentication, which is introduced by later
- * tickets (login, JWT resource server, internal mTLS).</p>
+ * <p>Deny-by-default posture: only the public authentication surface is
+ * reachable without authentication — POST /api/auth/register, POST
+ * /api/auth/login, GET /.well-known/jwks.json, and the actuator health probes
+ * (liveness and readiness). Every other endpoint requires explicit
+ * authentication. No server-side session is ever created.</p>
  */
 @Configuration
 @EnableWebSecurity
 public class SecurityConfig {
 
     private static final String REGISTRATION_ENDPOINT = "/api/auth/register";
+    private static final String LOGIN_ENDPOINT = "/api/auth/login";
+    private static final String JWKS_ENDPOINT = "/.well-known/jwks.json";
     private static final String ACTUATOR_HEALTH_ENDPOINTS = "/actuator/health/**";
 
     private final List<String> corsAllowedOrigins;
@@ -40,9 +43,10 @@ public class SecurityConfig {
 
     /**
      * Stateless filter chain: CSRF disabled (no cookie-based auth), no server-side
-     * session, no form login and no HTTP basic. Only the registration endpoint and
-     * the actuator health probes are public; everything else is denied by default
-     * so unauthenticated requests to non-public endpoints are rejected.
+     * session, no form login and no HTTP basic. Only the public authentication
+     * surface and the actuator health probes are public; everything else is
+     * denied by default so unauthenticated requests to non-public endpoints are
+     * rejected.
      */
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
@@ -55,6 +59,8 @@ public class SecurityConfig {
                 .logout(logout -> logout.disable())
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.POST, REGISTRATION_ENDPOINT).permitAll()
+                        .requestMatchers(HttpMethod.POST, LOGIN_ENDPOINT).permitAll()
+                        .requestMatchers(HttpMethod.GET, JWKS_ENDPOINT).permitAll()
                         .requestMatchers(ACTUATOR_HEALTH_ENDPOINTS).permitAll()
                         .anyRequest().authenticated());
         return http.build();
@@ -62,7 +68,8 @@ public class SecurityConfig {
 
     /**
      * CORS configuration allowing the Web UI origins that host the registration
-     * form call. Origins are externalized through auth.cors.allowed-origins.
+     * form and login calls. Origins are externalized through
+     * auth.cors.allowed-origins.
      */
     @Bean
     public CorsConfigurationSource corsConfigurationSource() {

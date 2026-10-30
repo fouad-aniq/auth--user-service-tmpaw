@@ -1,6 +1,21 @@
 spring:
   application:
     name: auth-service
+  cloud:
+    vault:
+      # Master switch for Vault-backed signing-key resolution. When disabled
+      # (local development and tests) an ephemeral RSA key is generated instead.
+      enabled: ${VAULT_ENABLED:false}
+  vault:
+    uri: ${VAULT_URI:https://vault:8200}
+    authentication: ${VAULT_AUTH:token}
+    token: ${VAULT_TOKEN:}
+    app-role:
+      role-id: ${VAULT_APPROLE_ROLE_ID:}
+      secret-id: ${VAULT_APPROLE_SECRET_ID:}
+    kubernetes:
+      role: ${VAULT_KUBERNETES_ROLE:}
+      service-account-token-file: ${VAULT_KUBERNETES_TOKEN_FILE:}
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/authdb}
     username: ${DB_USERNAME:auth}
@@ -70,3 +85,9 @@ logging:
 auth:
   cors:
     allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:3000,http://localhost:4200}
+  token:
+    access-token-ttl: PT15M
+    refresh-token-ttl: P7D
+    key-id: ${AUTH_TOKEN_KEY_ID:auth-key-1}
+    vault-signing-key-path: ${AUTH_TOKEN_VAULT_PATH:secret/data/auth/signing-key}
+    jwks-cache-max-age: PT1H

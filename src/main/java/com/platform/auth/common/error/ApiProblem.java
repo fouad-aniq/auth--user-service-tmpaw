@@ -4,12 +4,17 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 
 import java.net.URI;
+import java.time.Instant;
 import java.util.Objects;
 
 /**
  * RFC 7807 problem detail representation used for every failure rendered by the service.
  * Carries a stable machine-readable {@code code} field that the Web UI and downstream
  * services depend on.
+ *
+ * <p>The optional {@code lockedUntil} field is present only in ACCOUNT_LOCKED problems:
+ * it is exposed because the caller has already proven knowledge of the credential by
+ * supplying the correct password.</p>
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public final class ApiProblem {
@@ -34,13 +39,18 @@ public final class ApiProblem {
     @JsonProperty("code")
     private final String code;
 
-    private ApiProblem(URI type, String title, int status, String detail, String instance, String code) {
+    @JsonProperty("lockedUntil")
+    private final Instant lockedUntil;
+
+    private ApiProblem(URI type, String title, int status, String detail, String instance,
+                       String code, Instant lockedUntil) {
         this.type = type;
         this.title = title;
         this.status = status;
         this.detail = detail;
         this.instance = instance;
         this.code = code;
+        this.lockedUntil = lockedUntil;
     }
 
     /**
@@ -54,7 +64,29 @@ public final class ApiProblem {
     public static ApiProblem of(ErrorCode errorCode, String detail, String instance) {
         Objects.requireNonNull(errorCode, "errorCode must not be null");
         URI type = URI.create(DEFAULT_TYPE_PREFIX + errorCode.code().toLowerCase().replace('_', '-'));
-        return new ApiProblem(type, errorCode.title(), errorCode.httpStatus(), detail, instance, errorCode.code());
+        return new ApiProblem(type, errorCode.title(), errorCode.httpStatus(), detail, instance,
+                errorCode.code(), null);
+    }
+
+    /**
+     * Builds the 423 ACCOUNT_LOCKED problem carrying the {@code lockedUntil} timestamp.
+     * Only reachable after a correct password was supplied.
+     *
+     * @param lockedUntil the instant at which the lockout window expires
+     * @param instance    the request instance
+     * @return the account-locked problem detail
+     */
+    public static ApiProblem locked(Instant lockedUntil, String instance) {
+        URI type = URI.create(DEFAULT_TYPE_PREFIX
+                + ErrorCode.ACCOUNT_LOCKED.code().toLowerCase().replace('_', '-'));
+        return new ApiProblem(
+                type,
+                ErrorCode.ACCOUNT_LOCKED.title(),
+                ErrorCode.ACCOUNT_LOCKED.httpStatus(),
+                "The account is temporarily locked. Try again after the indicated time.",
+                instance,
+                ErrorCode.ACCOUNT_LOCKED.code(),
+                lockedUntil);
     }
 
     /**
@@ -89,5 +121,9 @@ public final class ApiProblem {
 
     public String getCode() {
         return code;
+    }
+
+    public Instant getLockedUntil() {
+        return lockedUntil;
     }
 }

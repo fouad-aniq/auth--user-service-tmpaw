@@ -9,6 +9,8 @@ public enum ErrorCode {
     VALIDATION_ERROR("VALIDATION_ERROR", 400, "Validation Error"),
     WEAK_PASSWORD("WEAK_PASSWORD", 400, "Weak Password"),
     EMAIL_ALREADY_REGISTERED("EMAIL_ALREADY_REGISTERED", 409, "Email Already Registered"),
+    INVALID_CREDENTIALS("INVALID_CREDENTIALS", 401, "Authentication failed"),
+    ACCOUNT_LOCKED("ACCOUNT_LOCKED", 423, "Account Locked"),
     INTERNAL_ERROR("INTERNAL_ERROR", 500, "Internal Error");
 
     private final String code;

@@ -12,7 +12,7 @@ import org.springframework.context.annotation.Configuration;
  *
  * <p>The published specification (served by springdoc at /v3/api-docs) is the
  * source of truth for Pact contract verification and for the Web UI and
- * downstream services consuming the registration contract.</p>
+ * downstream services consuming the registration, login, and JWKS contracts.</p>
  */
 @Configuration
 public class OpenApiConfig {
@@ -24,8 +24,9 @@ public class OpenApiConfig {
                         .title("Auth & User Service API")
                         .version("1.0.0")
                         .description("Platform authority for identity and access management. "
-                                + "Exposes user registration; authentication, token issuance, "
-                                + "RBAC and API key endpoints arrive in later releases.")
+                                + "Exposes user registration, credential-based login that issues "
+                                + "an RS256 access token and an opaque refresh token, and the "
+                                + "public JWKS endpoint for local token verification.")
                         .contact(new Contact()
                                 .name("Platform Team")
                                 .email("platform@example.com"))

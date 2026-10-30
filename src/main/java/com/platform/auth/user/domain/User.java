@@ -2,7 +2,6 @@ package com.platform.auth.user.domain;
 
 import com.platform.auth.role.domain.RoleName;
 
-import java.time.Duration;
 import java.time.Instant;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -18,9 +17,6 @@ import java.util.Set;
  * managed by persistence and is not mutated by domain behaviour.</p>
  */
 public class User {
-
-    private static final int MAX_FAILED_LOGIN_ATTEMPTS = 5;
-    private static final Duration LOCKOUT_DURATION = Duration.ofMinutes(15);
 
     private final UserId id;
     private final Email email;
@@ -124,8 +120,10 @@ public class User {
     }
 
     /**
-     * Records a failed authentication. Five consecutive failures lock the
-     * account for fifteen minutes.
+     * Records a failed authentication by incrementing the consecutive-failure
+     * counter. The authentication module's {@code LockoutPolicy} decides when
+     * the threshold triggers {@link #lock(Instant)}; a locked account ignores
+     * further failures because the lockout window is already active.
      */
     public void recordFailedLogin(Instant at) {
         Objects.requireNonNull(at, "at must not be null");
@@ -133,10 +131,21 @@ public class User {
             return;
         }
         this.failedLoginAttempts = this.failedLoginAttempts + 1;
-        if (this.failedLoginAttempts >= MAX_FAILED_LOGIN_ATTEMPTS) {
-            this.lockedUntil = at.plus(LOCKOUT_DURATION);
-            transitionTo(AccountStatus.LOCKED);
-        }
+    }
+
+    /**
+     * Locks the account until the given instant: sets {@code status = LOCKED}
+     * and {@code lockedUntil = until} (failure time + 15 minutes). Enforces the
+     * permitted ACTIVE → LOCKED transition inside the aggregate root so the
+     * lockout invariant cannot be bypassed; the lock self-heals through
+     * {@link #unlock()} or a successful login once the window has elapsed.
+     *
+     * @param until the instant at which the lockout window expires
+     */
+    public void lock(Instant until) {
+        Objects.requireNonNull(until, "until must not be null");
+        this.lockedUntil = until;
+        transitionTo(AccountStatus.LOCKED);
     }
 
     public void unlock() {
