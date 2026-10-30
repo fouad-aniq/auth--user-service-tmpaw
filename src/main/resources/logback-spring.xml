@@ -1,0 +1,44 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<configuration>
+    <include resource='org/springframework/boot/logging/logback/defaults.xml'/>
+
+    <springProperty scope='context' name='appName' source='spring.application.name' defaultValue='auth-service'/>
+
+    <!-- Structured JSON console appender for Loki ingestion.
+         correlationId is populated by CorrelationIdFilter; traceId/spanId by the Micrometer Tracing OTel bridge. -->
+    <appender name='JSON_CONSOLE' class='ch.qos.logback.core.ConsoleAppender'>
+        <encoder class='net.logstash.logback.encoder.LogstashEncoder'>
+            <customFields>{'service':'${appName}'}</customFields>
+            <fieldNames>
+                <timestamp>timestamp</timestamp>
+                <version>[ignore]</version>
+                <stackTrace>stack_trace</stackTrace>
+            </fieldNames>
+            <includeMdc>true</includeMdc>
+            <includeContext>false</includeContext>
+            <includeCallerData>false</includeCallerData>
+        </encoder>
+    </appender>
+
+    <!-- Plain-text fallback for local development when JSON logging is disabled. -->
+    <appender name='CONSOLE' class='ch.qos.logback.core.ConsoleAppender'>
+        <encoder>
+            <pattern>%d{ISO8601} %-5level [%X{correlationId:-}] [traceId=%X{traceId:-} spanId=%X{spanId:-}] %logger{36} - %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <springProfile name='local'>
+        <root level='INFO'>
+            <appender-ref ref='CONSOLE'/>
+        </root>
+    </springProfile>
+
+    <springProfile name='!local'>
+        <root level='INFO'>
+            <appender-ref ref='JSON_CONSOLE'/>
+        </root>
+    </springProfile>
+
+    <logger name='org.springframework.security' level='WARN'/>
+    <logger name='org.hibernate.SQL' level='WARN'/>
+</configuration>

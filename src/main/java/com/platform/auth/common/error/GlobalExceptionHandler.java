@@ -1,0 +1,96 @@
+package com.platform.auth.common.error;
+
+import com.platform.auth.credential.domain.WeakPasswordException;
+import com.platform.auth.user.application.EmailAlreadyRegisteredException;
+import jakarta.servlet.http.HttpServletRequest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.validation.FieldError;
+import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+
+/**
+ * Renders every failure as an RFC 7807 {@code application/problem+json} response with a
+ * stable machine-readable {@code code} field. Internal details are never leaked to the
+ * client; unexpected failures are logged server-side only.
+ */
+@RestControllerAdvice
+public class GlobalExceptionHandler {
+
+    private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
+
+    private static final String PASSWORD_FIELD = "password";
+
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    public ResponseEntity<ApiProblem> onValidation(MethodArgumentNotValidException ex,
+                                                   HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        ErrorCode code = resolveValidationCode(ex);
+        String detail = resolveValidationDetail(ex);
+        ApiProblem problem = ApiProblem.of(code, detail, instance);
+        return ResponseEntity.status(code.httpStatus())
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    @ExceptionHandler(EmailAlreadyRegisteredException.class)
+    public ResponseEntity<ApiProblem> onDuplicateEmail(EmailAlreadyRegisteredException ex,
+                                                       HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        ApiProblem problem = ApiProblem.of(
+                ErrorCode.EMAIL_ALREADY_REGISTERED,
+                "An account with the provided email could not be created.",
+                instance);
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    @ExceptionHandler(WeakPasswordException.class)
+    public ResponseEntity<ApiProblem> onWeakPassword(WeakPasswordException ex,
+                                                     HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        String detail = ex.getMessage() != null && !ex.getMessage().isBlank()
+                ? ex.getMessage()
+                : "The provided password does not meet the password policy.";
+        ApiProblem problem = ApiProblem.of(ErrorCode.WEAK_PASSWORD, detail, instance);
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    @ExceptionHandler(Exception.class)
+    public ResponseEntity<ApiProblem> onUnexpected(Exception ex, HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        log.error("Unexpected error while processing request {}", instance, ex);
+        ApiProblem problem = ApiProblem.internal(instance);
+        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    private ErrorCode resolveValidationCode(MethodArgumentNotValidException ex) {
+        for (FieldError fieldError : ex.getBindingResult().getFieldErrors()) {
+            if (PASSWORD_FIELD.equals(fieldError.getField())) {
+                return ErrorCode.WEAK_PASSWORD;
+            }
+        }
+        return ErrorCode.VALIDATION_ERROR;
+    }
+
+    private String resolveValidationDetail(MethodArgumentNotValidException ex) {
+        FieldError first = ex.getBindingResult().getFieldErrors().stream().findFirst().orElse(null);
+        if (first == null) {
+            return "The request payload is invalid.";
+        }
+        String message = first.getDefaultMessage();
+        if (message == null || message.isBlank()) {
+            message = "is invalid";
+        }
+        return "Field '" + first.getField() + "' " + message;
+    }
+}
