@@ -1,5 +1,6 @@
 package com.platform.auth.config;
 
+import com.platform.auth.credential.domain.PasswordPolicy;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.security.crypto.argon2.Argon2PasswordEncoder;
@@ -40,5 +41,15 @@ public class PasswordEncoderConfig {
                 SALT_LENGTH_BYTES, HASH_LENGTH_BYTES, PARALLELISM, MEMORY_KB, ITERATIONS));
         encoders.put(BCRYPT_ENCODING_ID, new BCryptPasswordEncoder());
         return new DelegatingPasswordEncoder(ARGON2ID_ENCODING_ID, encoders);
+    }
+
+    /**
+     * Registers the framework-free password-policy domain service as a bean so
+     * application-layer use cases can inject it while the credential domain
+     * package keeps zero Spring dependencies.
+     */
+    @Bean
+    public PasswordPolicy passwordPolicy() {
+        return new PasswordPolicy();
     }
 }
