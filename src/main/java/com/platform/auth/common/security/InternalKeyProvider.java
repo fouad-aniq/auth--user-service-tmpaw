@@ -57,7 +57,7 @@ public class InternalKeyProvider {
         if (response == null || response.getData() == null) {
             throw new IllegalStateException("Internal service key not found in Vault at path " + path);
         }
-        Map<String, Object> data = response.getData();
+        Map<String, Object> data = secretData(response);
         Object value = data.get(KEY_FIELD);
         if (value == null) {
             value = data.get("value");
@@ -67,6 +67,23 @@ public class InternalKeyProvider {
         }
         this.internalKey = value.toString();
         log.info("Internal service key resolved from Vault");
+    }
+
+    /**
+     * Returns the secret payload of a Vault response. Reads of a KV version 2
+     * data path through {@code VaultTemplate.read} return the versioned
+     * envelope ({@code data: {data: {...}, metadata: {...}}}) — the actual
+     * secret fields live in the nested data map, so the envelope is unwrapped
+     * when both envelope markers are present. Flat (KV version 1) payloads
+     * are returned unchanged.
+     */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> secretData(VaultResponse response) {
+        Map<String, Object> data = response.getData();
+        if (data.get("metadata") instanceof Map && data.get("data") instanceof Map) {
+            return (Map<String, Object>) data.get("data");
+        }
+        return data;
     }
 
     /**

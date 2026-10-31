@@ -90,7 +90,7 @@ public class VaultSigningKeyProvider implements SigningKeyProvider {
             throw new IllegalStateException(
                     "No signing key found at Vault path " + tokenProperties.getVaultSigningKeyPath());
         }
-        Map<String, Object> data = response.getData();
+        Map<String, Object> data = secretData(response);
         Object privateKeyValue = data.get(PRIVATE_KEY_FIELD);
         Object publicKeyValue = data.get(PUBLIC_KEY_FIELD);
         if (!(privateKeyValue instanceof String privateKeyPem)
@@ -111,6 +111,23 @@ public class VaultSigningKeyProvider implements SigningKeyProvider {
 
         this.publicKeySet = List.copyOf(publicKeySet);
         log.info("Resolved RSA signing key from Vault with kid={}", activeKid);
+    }
+
+    /**
+     * Returns the secret payload of a Vault response. Reads of a KV version 2
+     * data path through {@code VaultTemplate.read} return the versioned
+     * envelope ({@code data: {data: {...}, metadata: {...}}}) — the actual
+     * secret fields live in the nested data map, so the envelope is unwrapped
+     * when both envelope markers are present. Flat (KV version 1) payloads
+     * are returned unchanged.
+     */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> secretData(VaultResponse response) {
+        Map<String, Object> data = response.getData();
+        if (data.get("metadata") instanceof Map && data.get("data") instanceof Map) {
+            return (Map<String, Object>) data.get("data");
+        }
+        return data;
     }
 
     /**

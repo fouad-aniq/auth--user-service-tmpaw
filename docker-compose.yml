@@ -4,11 +4,21 @@
 #   auth-service : Spring Boot application (port 8081)
 #   postgres     : PostgreSQL 15 — system of record for auth_schema (Flyway)
 #   redis        : Redis 7 — health/readiness dependency
+#   vault        : HashiCorp Vault (dev mode) — signing key + internal service
+#                  key, activated through the "vault" profile
+#   vault-seed   : one-shot seeder for the Vault dev server (same profile)
 #
 # All configuration flows through environment variables; defaults are inline
-# so a plain `docker compose up -d --build` works without any .env file,
-# while `docker compose --env-file .env.docker up -d --build` applies the
-# values from .env.docker.
+# so a plain `docker compose up -d --build` works without any .env file:
+# Vault stays disabled and the service generates an ephemeral RSA signing key
+# at boot plus the development internal-key fallback ("dev-internal-key").
+#
+# `docker compose --env-file .env.docker up -d --build` activates the "vault"
+# profile (COMPOSE_PROFILES=vault): the auth-service then resolves both the
+# RSA signing key and the internal service key from the seeded Vault dev
+# server at startup. The signing-key material for the seeder is provided via
+# SIGNING_PRIVATE_KEY_B64 / SIGNING_PUBLIC_KEY_B64 (exported by
+# ./e2e-tests.sh, which generates a fresh keypair per run).
 # =============================================================================
 name: auth-service-stack
 
@@ -28,15 +38,20 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:4200}
-      # Token-signing configuration. Vault-backed key resolution is disabled by
-      # default: the service generates an ephemeral RSA signing key at boot
-      # (kid=auth-key-1), which is sufficient for the E2E environment.
+      # Token-signing / Vault configuration. With the vault profile active the
+      # RSA signing key is resolved from the seeded Vault dev server; without
+      # it the service falls back to an ephemeral RSA key (kid=auth-key-1).
       VAULT_ENABLED: ${VAULT_ENABLED:-false}
-      VAULT_URI: ${VAULT_URI:-https://vault:8200}
+      VAULT_URI: ${VAULT_URI:-http://vault:8200}
       VAULT_AUTH: ${VAULT_AUTH:-token}
-      VAULT_TOKEN: ${VAULT_TOKEN:-}
+      VAULT_TOKEN: ${VAULT_TOKEN:-e2e-dev-root-token}
       AUTH_TOKEN_KEY_ID: ${AUTH_TOKEN_KEY_ID:-auth-key-1}
       AUTH_TOKEN_VAULT_PATH: ${AUTH_TOKEN_VAULT_PATH:-secret/data/auth/signing-key}
+      AUTH_JWKS_URI: ${AUTH_JWKS_URI:-http://localhost:8081/.well-known/jwks.json}
+      # Internal surface (/internal/*): X-Internal-Key is validated against the
+      # Vault-resolved secret; X-API-Version must be in the supported set.
+      AUTH_INTERNAL_KEY_VAULT_PATH: ${AUTH_INTERNAL_KEY_VAULT_PATH:-secret/data/auth/internal-key}
+      AUTH_INTERNAL_SUPPORTED_VERSIONS: ${AUTH_INTERNAL_SUPPORTED_VERSIONS:-v1}
       JAVA_OPTS: ${JAVA_OPTS:--XX:MaxRAMPercentage=75.0}
     ports:
       - "${AUTH_SERVICE_HTTP_PORT:-8081}:8081"
@@ -45,6 +60,12 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      vault:
+        condition: service_healthy
+        required: false
+      vault-seed:
+        condition: service_completed_successfully
+        required: false
     networks:
       - auth-net
     restart: unless-stopped
@@ -93,6 +114,97 @@ services:
     networks:
       - auth-net
     restart: unless-stopped
+
+  # -------------------------------------------------------------------------
+  # HashiCorp Vault (dev mode) — source of the RSA signing key and the
+  # internal service key. In-memory dev server with a fixed development root
+  # token; only started when the "vault" profile is active (COMPOSE_PROFILES).
+  # -------------------------------------------------------------------------
+  vault:
+    image: hashicorp/vault:1.15
+    profiles:
+      - vault
+    cap_add:
+      - IPC_LOCK
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: ${VAULT_TOKEN:-e2e-dev-root-token}
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+    ports:
+      # Exposed on a non-default host port for debugging only; the application
+      # connects over the internal Docker network.
+      - "${VAULT_EXPOSED_PORT:-18200}:8200"
+    healthcheck:
+      test: ["CMD-SHELL", "VAULT_ADDR=http://127.0.0.1:8200 vault status >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    networks:
+      - auth-net
+    restart: unless-stopped
+
+  # -------------------------------------------------------------------------
+  # One-shot seeder for the Vault dev server. Ensures secret/ is a KV v2
+  # mount, writes the internal service key and — when the key material is
+  # provided via SIGNING_PRIVATE_KEY_B64 / SIGNING_PUBLIC_KEY_B64 (base64 of
+  # the PEM files, exported by ./e2e-tests.sh) — the RSA signing key pair
+  # consumed by the auth-service at startup. Exits non-zero when the vault
+  # profile is active but the signing-key material is missing, so a
+  # misconfigured Vault mode fails fast at seeding time instead of
+  # crash-looping the application.
+  # -------------------------------------------------------------------------
+  vault-seed:
+    image: hashicorp/vault:1.15
+    profiles:
+      - vault
+    depends_on:
+      vault:
+        condition: service_healthy
+    environment:
+      VAULT_ADDR: http://vault:8200
+      VAULT_TOKEN: ${VAULT_TOKEN:-e2e-dev-root-token}
+      SEED_INTERNAL_KEY: ${AUTH_INTERNAL_KEY:-e2e-internal-key}
+      SEED_INTERNAL_KEY_PATH: ${AUTH_INTERNAL_KEY_VAULT_PATH:-secret/data/auth/internal-key}
+      SEED_SIGNING_KEY_PATH: ${AUTH_TOKEN_VAULT_PATH:-secret/data/auth/signing-key}
+      SEED_KEY_ID: ${AUTH_TOKEN_KEY_ID:-auth-key-1}
+      SEED_SIGNING_PRIVATE_KEY_B64: ${SIGNING_PRIVATE_KEY_B64:-}
+      SEED_SIGNING_PUBLIC_KEY_B64: ${SIGNING_PUBLIC_KEY_B64:-}
+    command:
+      - sh
+      - -c
+      - |
+        set -eu
+        if [ -z "$$SEED_SIGNING_PRIVATE_KEY_B64" ] || [ -z "$$SEED_SIGNING_PUBLIC_KEY_B64" ]; then
+          echo "ERROR: SIGNING_PRIVATE_KEY_B64 / SIGNING_PUBLIC_KEY_B64 are required" \
+               "in vault mode (./e2e-tests.sh exports them automatically)."
+          exit 1
+        fi
+        # Derive the KV mount from the configured paths, then guarantee it is
+        # KV version 2 so the secret/data/... data paths the application
+        # reads resolve. The kv CLI wants the mount-qualified logical path
+        # (secret/auth/...), while the application reads the KV v2 data path
+        # (secret/data/auth/...).
+        kv_mount="$${SEED_INTERNAL_KEY_PATH%%/data/*}"
+        strip_prefix="$${kv_mount}/data/"
+        mount_name="$${kv_mount#/}"
+        internal_kv_path="$${SEED_INTERNAL_KEY_PATH#"$${strip_prefix}"}"
+        signing_kv_path="$${SEED_SIGNING_KEY_PATH#"$${strip_prefix}"}"
+        mount_version="$$(vault read -format=json "sys/mounts/$$mount_name" 2>/dev/null \
+          | grep -o '"version": *"[0-9]*"' | cut -d'"' -f4 || true)"
+        if [ "$$mount_version" != "2" ]; then
+          vault secrets disable "$$mount_name" >/dev/null 2>&1 || true
+          vault secrets enable -path="$$mount_name" -version=2 kv >/dev/null
+          echo "mounted $$mount_name as KV version 2"
+        fi
+        printf '%s' "$$SEED_SIGNING_PRIVATE_KEY_B64" | base64 -d > /tmp/seed-private.pem
+        printf '%s' "$$SEED_SIGNING_PUBLIC_KEY_B64" | base64 -d > /tmp/seed-public.pem
+        vault kv put "$$mount_name/$$signing_kv_path" privateKey=@/tmp/seed-private.pem publicKey=@/tmp/seed-public.pem keyId="$$SEED_KEY_ID" >/dev/null
+        vault kv put "$$mount_name/$$internal_kv_path" internal-key="$$SEED_INTERNAL_KEY" >/dev/null
+        rm -f /tmp/seed-private.pem /tmp/seed-public.pem
+        echo "seeded $$SEED_SIGNING_KEY_PATH (kid=$$SEED_KEY_ID) and $$SEED_INTERNAL_KEY_PATH"
+    networks:
+      - auth-net
+    restart: "no"
 
 volumes:
   postgres-data:
