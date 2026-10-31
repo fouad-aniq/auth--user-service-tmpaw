@@ -41,6 +41,11 @@ spring:
     redis:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
+      # Bounded command/connect timeouts so revocation-sensitive paths
+      # (refresh/logout and the validation filter) fail closed quickly
+      # instead of hanging on an unreachable Redis.
+      timeout: ${SPRING_DATA_REDIS_TIMEOUT:2s}
+      connect-timeout: ${SPRING_DATA_REDIS_CONNECT_TIMEOUT:2s}
   jackson:
     serialization:
       write-dates-as-timestamps: false

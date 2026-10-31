@@ -5,9 +5,10 @@ import io.micrometer.core.instrument.MeterRegistry;
 import org.springframework.stereotype.Component;
 
 /**
- * Authentication, token-issuance, JWKS, JWT-validation, and internal-caller
- * metrics. Counters are created once at construction and cached by the meter
- * registry, so recording is cheap on the request path.
+ * Authentication, token-issuance, JWKS, JWT-validation, internal-caller,
+ * refresh/logout, revocation-rejection, and Redis-degradation metrics.
+ * Counters are created once at construction and cached by the meter registry,
+ * so recording is cheap on the request path.
  */
 @Component
 public class AuthMetrics {
@@ -15,6 +16,8 @@ public class AuthMetrics {
     private static final String LOGIN_OUTCOMES = "auth.login.outcomes";
     private static final String JWT_VALIDATION = "auth.jwt.validation";
     private static final String INTERNAL_CALLER = "auth.internal.caller";
+    private static final String REFRESH_OUTCOMES = "auth.refresh.outcomes";
+    private static final String LOGOUT_OUTCOMES = "auth.logout.outcomes";
     private static final String OUTCOME_TAG = "outcome";
 
     private final MeterRegistry meterRegistry;
@@ -30,6 +33,14 @@ public class AuthMetrics {
     private final Counter jwtValidationInvalidSignatureCounter;
     private final Counter jwtValidationExpiredCounter;
     private final Counter internalCallerRejectedCounter;
+    private final Counter refreshSuccessCounter;
+    private final Counter refreshExpiredCounter;
+    private final Counter refreshReplayedCounter;
+    private final Counter refreshRevokedCounter;
+    private final Counter logoutSuccessCounter;
+    private final Counter logoutAllSuccessCounter;
+    private final Counter revocationRejectionCounter;
+    private final Counter revocationStoreDegradationCounter;
 
     public AuthMetrics(MeterRegistry meterRegistry) {
         this.meterRegistry = meterRegistry;
@@ -53,6 +64,18 @@ public class AuthMetrics {
         this.internalCallerRejectedCounter = Counter.builder(INTERNAL_CALLER)
                 .description("Internal caller outcomes by category")
                 .tag(OUTCOME_TAG, "rejected")
+                .register(meterRegistry);
+        this.refreshSuccessCounter = refreshOutcome("success");
+        this.refreshExpiredCounter = refreshOutcome("expired");
+        this.refreshReplayedCounter = refreshOutcome("replayed");
+        this.refreshRevokedCounter = refreshOutcome("revoked");
+        this.logoutSuccessCounter = logoutOutcome("success");
+        this.logoutAllSuccessCounter = logoutOutcome("all_success");
+        this.revocationRejectionCounter = Counter.builder("auth.revocation.rejections")
+                .description("Requests rejected due to a blacklist or session-marker hit")
+                .register(meterRegistry);
+        this.revocationStoreDegradationCounter = Counter.builder("auth.revocation.store.degradation")
+                .description("Redis-unavailable degradation events on revocation-sensitive paths")
                 .register(meterRegistry);
     }
 
@@ -104,6 +127,38 @@ public class AuthMetrics {
         internalCallerRejectedCounter.increment();
     }
 
+    public void recordRefreshSuccess() {
+        refreshSuccessCounter.increment();
+    }
+
+    public void recordRefreshExpired() {
+        refreshExpiredCounter.increment();
+    }
+
+    public void recordRefreshReplayed() {
+        refreshReplayedCounter.increment();
+    }
+
+    public void recordRefreshRevoked() {
+        refreshRevokedCounter.increment();
+    }
+
+    public void recordLogoutSuccess() {
+        logoutSuccessCounter.increment();
+    }
+
+    public void recordLogoutAllSuccess() {
+        logoutAllSuccessCounter.increment();
+    }
+
+    public void recordRevocationRejection() {
+        revocationRejectionCounter.increment();
+    }
+
+    public void recordRevocationStoreDegradation() {
+        revocationStoreDegradationCounter.increment();
+    }
+
     private Counter loginOutcome(String outcome) {
         return Counter.builder(LOGIN_OUTCOMES)
                 .description("Login outcomes by category")
@@ -114,6 +169,20 @@ public class AuthMetrics {
     private Counter jwtValidation(String outcome) {
         return Counter.builder(JWT_VALIDATION)
                 .description("JWT validation outcomes by category")
+                .tag(OUTCOME_TAG, outcome)
+                .register(meterRegistry);
+    }
+
+    private Counter refreshOutcome(String outcome) {
+        return Counter.builder(REFRESH_OUTCOMES)
+                .description("Refresh outcomes by category")
+                .tag(OUTCOME_TAG, outcome)
+                .register(meterRegistry);
+    }
+
+    private Counter logoutOutcome(String outcome) {
+        return Counter.builder(LOGOUT_OUTCOMES)
+                .description("Logout outcomes by category")
                 .tag(OUTCOME_TAG, outcome)
                 .register(meterRegistry);
     }

@@ -12,8 +12,8 @@ import org.springframework.context.annotation.Configuration;
  *
  * <p>The published specification (served by springdoc at /v3/api-docs) is the
  * source of truth for Pact contract verification and for the Web UI and
- * downstream services consuming the registration, login, JWKS, and internal
- * validate contracts.</p>
+ * downstream services consuming the registration, login, refresh, logout,
+ * logout-all, JWKS, and internal validate contracts.</p>
  */
 @Configuration
 public class OpenApiConfig {
@@ -26,11 +26,12 @@ public class OpenApiConfig {
                         .version("1.0.0")
                         .description("Platform authority for identity and access management. "
                                 + "Exposes user registration, credential-based login that issues "
-                                + "an RS256 access token and an opaque refresh token, the "
-                                + "public JWKS endpoint for local token verification, and the "
-                                + "credential-protected, X-API-Version-versioned "
-                                + "GET /internal/auth/validate contract consumed as a fallback "
-                                + "by URL Management and Analytics.")
+                                + "an RS256 access token and an opaque refresh token, session "
+                                + "renewal via single-use rotating refresh tokens, current-session "
+                                + "logout, logout-all, the public JWKS endpoint for local token "
+                                + "verification, and the credential-protected, "
+                                + "X-API-Version-versioned GET /internal/auth/validate contract "
+                                + "consumed as a fallback by URL Management and Analytics.")
                         .contact(new Contact()
                                 .name("Platform Team")
                                 .email("platform@example.com"))

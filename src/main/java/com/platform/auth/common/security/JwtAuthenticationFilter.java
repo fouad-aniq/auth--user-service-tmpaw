@@ -20,12 +20,17 @@ import java.util.stream.Collectors;
 
 /**
  * Reads the {@code Authorization: Bearer} header, verifies the token locally via
- * the shared {@link JwtVerifier}, and populates the security context with an
- * authenticated {@link AuthenticatedPrincipal} for the request duration.
+ * the shared {@link JwtVerifier} (signature, expiry, blacklist, session marker),
+ * and populates the security context with an authenticated
+ * {@link AuthenticatedPrincipal} (userId, roles, tier, jti, tokenExpiresAt) for
+ * the request duration.
  *
  * <p>On any failure the filter delegates to the {@link AuthenticationEntryPoint}
  * — it never throws raw exceptions. A request without a token stays
  * unauthenticated and deny-by-default rules decide the outcome.</p>
+ *
+ * <p>On {@link RevocationStoreUnavailableException} the filter fails closed —
+ * rejects with 401 and never silently accepts a potentially revoked token.</p>
  *
  * <p>The filter is skipped on {@code /internal/*} paths: there the bearer token
  * (if any) is the subject of validation, not the caller's credential, and the
@@ -85,7 +90,7 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         try {
             VerifiedTokenClaims claims = jwtVerifier.verify(token);
             AuthenticatedPrincipal principal = AuthenticatedPrincipal.of(
-                    claims.sub(), claims.roles(), claims.tier());
+                    claims.sub(), claims.roles(), claims.tier(), claims.jti(), claims.exp());
             Set<SimpleGrantedAuthority> authorities = claims.roles().stream()
                     .map(SimpleGrantedAuthority::new)
                     .collect(Collectors.toUnmodifiableSet());
@@ -104,6 +109,13 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             SecurityContextHolder.clearContext();
             authenticationEntryPoint.commence(request, response,
                     new BadCredentialsException(ex.getMessage(), ex));
+        } catch (RevocationStoreUnavailableException ex) {
+            // Fail closed: reject rather than silently accept a potentially
+            // revoked token. The degradation metric is recorded by the adapter.
+            log.warn("Revocation store unavailable; failing closed");
+            SecurityContextHolder.clearContext();
+            authenticationEntryPoint.commence(request, response,
+                    new BadCredentialsException("Revocation store unavailable", ex));
         }
     }
 }

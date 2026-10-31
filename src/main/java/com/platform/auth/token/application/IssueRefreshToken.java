@@ -17,9 +17,11 @@ import java.util.Objects;
 
 /**
  * Use case that mints an opaque refresh token. Generates random token material,
- * persists only its hash with a new token family, and returns the plaintext
- * exactly once to the caller. Rotation and revocation are deferred to the
- * token-lifecycle ticket.
+ * persists only its hash, and returns the plaintext exactly once to the caller.
+ *
+ * <p>{@link #issue(UserId)} starts a NEW session family per login;
+ * {@link #rotate(UserId, TokenFamilyId)} issues the successor token in the SAME
+ * family (rotation chain). The calling use case marks the predecessor used.</p>
  */
 @Service
 public class IssueRefreshToken {
@@ -48,12 +50,31 @@ public class IssueRefreshToken {
     }
 
     /**
-     * Issues a new opaque refresh token for the given user.
+     * Issues a new opaque refresh token for the given user, starting a NEW
+     * session family.
      *
      * @param userId the owner user
-     * @return the plaintext token (returned once) plus its expiry
+     * @return the plaintext token (returned once) plus its persisted identity
      */
     public IssuedRefreshToken issue(UserId userId) {
+        return issueInternal(userId, TokenFamilyId.generate());
+    }
+
+    /**
+     * Issues the successor refresh token in the SAME session family (rotation
+     * chain). The plaintext is returned exactly once; the calling use case
+     * marks the predecessor used.
+     *
+     * @param userId   the owner user
+     * @param familyId the session family to continue
+     * @return the plaintext token (returned once) plus its persisted identity
+     */
+    public IssuedRefreshToken rotate(UserId userId, TokenFamilyId familyId) {
+        Objects.requireNonNull(familyId, "familyId must not be null");
+        return issueInternal(userId, familyId);
+    }
+
+    private IssuedRefreshToken issueInternal(UserId userId, TokenFamilyId familyId) {
         byte[] randomBytes = new byte[TOKEN_BYTES];
         secureRandom.nextBytes(randomBytes);
         String plaintext = Base64.getUrlEncoder().withoutPadding().encodeToString(randomBytes);
@@ -61,12 +82,11 @@ public class IssueRefreshToken {
         String tokenHash = refreshTokenHasher.hash(plaintext);
         Instant issuedAt = clock.instant();
         Instant expiresAt = issuedAt.plus(tokenProperties.getRefreshTokenTtl());
-        TokenFamilyId familyId = TokenFamilyId.generate();
 
         RefreshToken refreshToken = RefreshToken.issue(userId, tokenHash, familyId, issuedAt, expiresAt);
-        refreshTokenRepository.save(refreshToken);
+        RefreshToken saved = refreshTokenRepository.save(refreshToken);
 
         authMetrics.recordRefreshTokenIssued();
-        return new IssuedRefreshToken(plaintext, expiresAt);
+        return IssuedRefreshToken.of(saved.id(), plaintext, tokenHash, familyId, expiresAt);
     }
 }

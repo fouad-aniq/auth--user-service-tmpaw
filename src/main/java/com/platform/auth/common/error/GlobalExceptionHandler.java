@@ -2,6 +2,8 @@ package com.platform.auth.common.error;
 
 import com.platform.auth.authentication.application.AccountLockedException;
 import com.platform.auth.authentication.application.InvalidCredentialsException;
+import com.platform.auth.authentication.application.InvalidRefreshTokenException;
+import com.platform.auth.common.security.RevocationStoreUnavailableException;
 import com.platform.auth.common.security.TokenValidationException;
 import com.platform.auth.credential.domain.WeakPasswordException;
 import com.platform.auth.observability.AuthMetrics;
@@ -27,6 +29,10 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
  * suspended/pending accounts all produce a byte-identical 401 INVALID_CREDENTIALS body.
  * The only observable difference is ACCOUNT_LOCKED (423), which is returned only after a
  * correct password was supplied — proving the caller already knows the credential.</p>
+ *
+ * <p>Every refresh failure (unknown, expired, already-used, revoked, replayed, non-owned,
+ * or account no longer allowed to authenticate) maps to a byte-identical 401
+ * INVALID_REFRESH_TOKEN problem; the handler never discloses which condition applied.</p>
  */
 @RestControllerAdvice
 public class GlobalExceptionHandler {
@@ -56,10 +62,6 @@ public class GlobalExceptionHandler {
                 .body(problem);
     }
 
-    /**
-     * Maps a malformed or unreadable request body (including unexpected fields
-     * rejected by FAIL_ON_UNKNOWN_PROPERTIES) to a 400 VALIDATION_ERROR problem.
-     */
     @ExceptionHandler(HttpMessageNotReadableException.class)
     public ResponseEntity<ApiProblem> onUnreadable(HttpMessageNotReadableException ex,
                                                    HttpServletRequest request) {
@@ -98,12 +100,6 @@ public class GlobalExceptionHandler {
                 .body(problem);
     }
 
-    /**
-     * Maps every authentication failure to a byte-identical 401 INVALID_CREDENTIALS
-     * problem so account existence is never disclosed. The exception message is
-     * deliberately ignored — the same static detail is used for unknown email,
-     * wrong password, and suspended/pending accounts.
-     */
     @ExceptionHandler(InvalidCredentialsException.class)
     public ResponseEntity<ApiProblem> onInvalidCredentials(InvalidCredentialsException ex,
                                                            HttpServletRequest request) {
@@ -117,11 +113,6 @@ public class GlobalExceptionHandler {
                 .body(problem);
     }
 
-    /**
-     * Maps the account-locked failure to a 423 ACCOUNT_LOCKED problem carrying the
-     * {@code lockedUntil} timestamp. Only reachable after a correct password was
-     * supplied, so the caller has already proven knowledge of the credential.
-     */
     @ExceptionHandler(AccountLockedException.class)
     public ResponseEntity<ApiProblem> onAccountLocked(AccountLockedException ex,
                                                       HttpServletRequest request) {
@@ -133,10 +124,40 @@ public class GlobalExceptionHandler {
     }
 
     /**
-     * Maps token verification failures surfacing outside the filter chain (e.g.
-     * the internal validate endpoint) to a 401 problem carrying the exception's
-     * stable code (INVALID_TOKEN or TOKEN_EXPIRED). Detail text stays generic.
+     * Maps every refresh failure to a byte-identical 401 INVALID_REFRESH_TOKEN
+     * problem; never discloses which condition applied.
      */
+    @ExceptionHandler(InvalidRefreshTokenException.class)
+    public ResponseEntity<ApiProblem> onInvalidRefreshToken(InvalidRefreshTokenException ex,
+                                                            HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        ApiProblem problem = ApiProblem.of(
+                ErrorCode.INVALID_REFRESH_TOKEN,
+                "The refresh token is not valid.",
+                instance);
+        return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    /**
+     * Fail-closed problem when Redis is unreachable on a revocation-sensitive
+     * write path (refresh/logout). The degradation metric is already recorded by
+     * the adapter and no token material is exposed.
+     */
+    @ExceptionHandler(RevocationStoreUnavailableException.class)
+    public ResponseEntity<ApiProblem> onRevocationStoreUnavailable(RevocationStoreUnavailableException ex,
+                                                                   HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        ApiProblem problem = ApiProblem.of(
+                ErrorCode.REVOCATION_STORE_UNAVAILABLE,
+                "The service is temporarily unable to process the request. Please try again later.",
+                instance);
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
     @ExceptionHandler(TokenValidationException.class)
     public ResponseEntity<ApiProblem> onTokenValidation(TokenValidationException ex,
                                                         HttpServletRequest request) {
@@ -172,22 +193,12 @@ public class GlobalExceptionHandler {
                 .body(problem);
     }
 
-    /**
-     * Increments the login validation_error outcome counter when the rejected
-     * payload was destined for the login endpoint, so malformed, missing, or
-     * unexpected login fields are observable like every other login outcome.
-     */
     private void recordLoginValidationErrorIfNeeded(HttpServletRequest request) {
         if (LOGIN_ENDPOINT.equals(request.getRequestURI())) {
             authMetrics.recordLoginValidationError();
         }
     }
 
-    /**
-     * Resolves the error code for a bean-validation failure. Login payload
-     * problems always render the ticket-mandated VALIDATION_ERROR; the
-     * WEAK_PASSWORD mapping is reserved for registration password fields.
-     */
     private ErrorCode resolveValidationCode(MethodArgumentNotValidException ex,
                                             HttpServletRequest request) {
         if (!REGISTRATION_ENDPOINT.equals(request.getRequestURI())) {

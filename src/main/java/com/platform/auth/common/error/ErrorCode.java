@@ -14,9 +14,11 @@ public enum ErrorCode {
     INTERNAL_ERROR("INTERNAL_ERROR", 500, "Internal Error"),
     INVALID_TOKEN("INVALID_TOKEN", 401, "Authentication failed"),
     TOKEN_EXPIRED("TOKEN_EXPIRED", 401, "Authentication failed"),
+    INVALID_REFRESH_TOKEN("INVALID_REFRESH_TOKEN", 401, "Authentication failed"),
     FORBIDDEN("FORBIDDEN", 403, "Forbidden"),
     INVALID_INTERNAL_CREDENTIAL("INVALID_INTERNAL_CREDENTIAL", 401, "Authentication failed"),
-    UNSUPPORTED_API_VERSION("UNSUPPORTED_API_VERSION", 400, "Unsupported API Version");
+    UNSUPPORTED_API_VERSION("UNSUPPORTED_API_VERSION", 400, "Unsupported API Version"),
+    REVOCATION_STORE_UNAVAILABLE("REVOCATION_STORE_UNAVAILABLE", 503, "Service Unavailable");
 
     private final String code;
     private final int httpStatus;

@@ -3,7 +3,8 @@
 # Services:
 #   auth-service : Spring Boot application (port 8081)
 #   postgres     : PostgreSQL 15 — system of record for auth_schema (Flyway)
-#   redis        : Redis 7 — health/readiness dependency
+#   redis        : Redis 7 — revocation store (jwt:blacklist:*, session:revoked:*,
+#                  refresh:state:*) and health/readiness dependency
 #   vault        : HashiCorp Vault (dev mode) — signing key + internal service
 #                  key, activated through the "vault" profile
 #   vault-seed   : one-shot seeder for the Vault dev server (same profile)
@@ -35,8 +36,16 @@ services:
       DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-authdb}
       DB_USERNAME: ${POSTGRES_USER:-auth}
       DB_PASSWORD: ${POSTGRES_PASSWORD:-auth}
+      # Redis revocation store. Host/port bind spring.data.redis.*; the
+      # bounded connect/read timeouts keep revocation-sensitive paths
+      # (refresh/logout) failing closed quickly when Redis is unreachable
+      # instead of hanging on a dead connection.
       REDIS_HOST: redis
       REDIS_PORT: "6379"
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_DATA_REDIS_PORT: "6379"
+      SPRING_DATA_REDIS_TIMEOUT: ${SPRING_DATA_REDIS_TIMEOUT:-2s}
+      SPRING_DATA_REDIS_CONNECT_TIMEOUT: ${SPRING_DATA_REDIS_CONNECT_TIMEOUT:-2s}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:4200}
       # Token-signing / Vault configuration. With the vault profile active the
       # RSA signing key is resolved from the seeded Vault dev server; without
@@ -96,7 +105,10 @@ services:
     restart: unless-stopped
 
   # -------------------------------------------------------------------------
-  # Redis 7 — health/readiness indicator dependency
+  # Redis 7 — revocation store backing jwt:blacklist:*, session:revoked:*,
+  # and refresh:state:* keys with native TTLs. AOF persistence keeps the
+  # blacklist/session markers across restarts; the healthcheck feeds the
+  # actuator readiness probe.
   # -------------------------------------------------------------------------
   redis:
     image: redis:7-alpine

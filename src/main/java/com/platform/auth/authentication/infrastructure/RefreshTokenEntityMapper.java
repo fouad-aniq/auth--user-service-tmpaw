@@ -8,7 +8,8 @@ import org.springframework.stereotype.Component;
 
 /**
  * Maps between the {@link RefreshToken} aggregate and its JPA entity,
- * unwrapping the id and family value objects.
+ * unwrapping the id and family value objects and preserving the rotation
+ * bookkeeping (usedAt, rotatedToId, version).
  */
 @Component
 public class RefreshTokenEntityMapper {
@@ -21,7 +22,10 @@ public class RefreshTokenEntityMapper {
                 refreshToken.familyId().value(),
                 refreshToken.issuedAt(),
                 refreshToken.expiresAt(),
-                refreshToken.revoked());
+                refreshToken.revoked(),
+                refreshToken.usedAt(),
+                refreshToken.rotatedToId() == null ? null : refreshToken.rotatedToId().value(),
+                refreshToken.version());
     }
 
     public RefreshToken toDomain(RefreshTokenJpaEntity entity) {
@@ -32,6 +36,9 @@ public class RefreshTokenEntityMapper {
                 TokenFamilyId.fromString(entity.getFamilyId().toString()),
                 entity.getIssuedAt(),
                 entity.getExpiresAt(),
-                entity.isRevoked());
+                entity.isRevoked(),
+                entity.getUsedAt(),
+                entity.getRotatedToId() == null ? null : RefreshTokenId.of(entity.getRotatedToId()),
+                entity.getVersion());
     }
 }

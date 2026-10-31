@@ -4,6 +4,7 @@ import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
 import jakarta.persistence.Table;
+import jakarta.persistence.Version;
 
 import java.time.Instant;
 import java.util.UUID;
@@ -11,6 +12,10 @@ import java.util.UUID;
 /**
  * JPA mapping of the {@code auth_schema.refresh_tokens} table. Only the hash of
  * the refresh token is stored; the plaintext is never persisted.
+ *
+ * <p>Rotation bookkeeping columns ({@code used_at}, {@code rotated_to_id}) and
+ * the optimistic-locking {@code version} were added by V4 so exactly one
+ * concurrent rotation succeeds.</p>
  */
 @Entity
 @Table(name = "refresh_tokens", schema = "auth_schema")
@@ -38,11 +43,22 @@ public class RefreshTokenJpaEntity {
     @Column(name = "revoked", nullable = false)
     private boolean revoked;
 
+    @Column(name = "used_at")
+    private Instant usedAt;
+
+    @Column(name = "rotated_to_id")
+    private UUID rotatedToId;
+
+    @Version
+    @Column(name = "version", nullable = false)
+    private long version;
+
     protected RefreshTokenJpaEntity() {
     }
 
     public RefreshTokenJpaEntity(UUID id, UUID userId, String tokenHash, UUID familyId,
-                                 Instant issuedAt, Instant expiresAt, boolean revoked) {
+                                 Instant issuedAt, Instant expiresAt, boolean revoked,
+                                 Instant usedAt, UUID rotatedToId, long version) {
         this.id = id;
         this.userId = userId;
         this.tokenHash = tokenHash;
@@ -50,6 +66,9 @@ public class RefreshTokenJpaEntity {
         this.issuedAt = issuedAt;
         this.expiresAt = expiresAt;
         this.revoked = revoked;
+        this.usedAt = usedAt;
+        this.rotatedToId = rotatedToId;
+        this.version = version;
     }
 
     public UUID getId() {
@@ -78,5 +97,17 @@ public class RefreshTokenJpaEntity {
 
     public boolean isRevoked() {
         return revoked;
+    }
+
+    public Instant getUsedAt() {
+        return usedAt;
+    }
+
+    public UUID getRotatedToId() {
+        return rotatedToId;
+    }
+
+    public long getVersion() {
+        return version;
     }
 }

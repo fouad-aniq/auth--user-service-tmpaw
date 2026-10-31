@@ -5,6 +5,7 @@ import com.nimbusds.jose.crypto.RSASSAVerifier;
 import com.nimbusds.jose.jwk.RSAKey;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
+import com.platform.auth.observability.AuthMetrics;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -22,9 +23,13 @@ import java.util.Set;
  * from the cached JWKS, verifies the signature, and checks iat/exp. On an
  * unknown kid it refreshes the cache once and retries before rejecting.
  *
- * <p>Stateless and in-process: p99 &lt; 5 ms with zero network hops on the hot
- * path. Failures surface as {@link TokenValidationException} carrying a stable
- * code; the message never discloses why the token failed.</p>
+ * <p>After local signature/expiry verification the wired revocation checks run:
+ * {@code jwt:blacklist:{jti}} and {@code session:revoked:{userId}} compared
+ * against iat. Either hit records the revocation-rejection counter and throws
+ * {@link TokenValidationException} with the generic INVALID_TOKEN code. Redis
+ * unavailability propagates as {@link RevocationStoreUnavailableException} so
+ * revocation-sensitive paths fail closed. The checks are in-process Redis
+ * lookups — never a call to another service.</p>
  */
 @Component
 public class NimbusJwtVerifier implements JwtVerifier {
@@ -38,13 +43,16 @@ public class NimbusJwtVerifier implements JwtVerifier {
     private final JwksProvider jwksProvider;
     private final Clock clock;
     private final RevocationChecker revocationChecker;
+    private final AuthMetrics authMetrics;
 
     public NimbusJwtVerifier(JwksProvider jwksProvider,
                              Clock clock,
-                             RevocationChecker revocationChecker) {
+                             RevocationChecker revocationChecker,
+                             AuthMetrics authMetrics) {
         this.jwksProvider = jwksProvider;
         this.clock = clock;
         this.revocationChecker = revocationChecker;
+        this.authMetrics = authMetrics;
     }
 
     @Override
@@ -101,6 +109,7 @@ public class NimbusJwtVerifier implements JwtVerifier {
         if (issuedAt != null && issuedAt.toInstant().isAfter(now.plusSeconds(CLOCK_SKEW_SECONDS))) {
             throw new TokenValidationException(TokenValidationException.CODE_INVALID);
         }
+        Instant iat = issuedAt == null ? now : issuedAt.toInstant();
 
         String sub = claims.getSubject();
         if (sub == null || sub.isBlank()) {
@@ -109,13 +118,19 @@ public class NimbusJwtVerifier implements JwtVerifier {
 
         String jti = claims.getJWTID();
         if (jti != null && revocationChecker.isRevoked(jti)) {
+            authMetrics.recordRevocationRejection();
+            throw new TokenValidationException(TokenValidationException.CODE_INVALID);
+        }
+
+        if (revocationChecker.isSessionRevoked(sub, iat)) {
+            authMetrics.recordRevocationRejection();
             throw new TokenValidationException(TokenValidationException.CODE_INVALID);
         }
 
         Set<String> roles = extractRoles(claims);
         String tier = extractTier(claims);
 
-        return VerifiedTokenClaims.of(sub, roles, tier, expiration.toInstant(), jti, kid);
+        return VerifiedTokenClaims.of(sub, roles, tier, iat, expiration.toInstant(), jti, kid);
     }
 
     private RSAKey resolveKey(String kid) {
