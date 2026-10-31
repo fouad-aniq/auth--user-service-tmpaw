@@ -19,6 +19,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
@@ -40,6 +41,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -55,8 +57,8 @@ import static org.assertj.core.api.Assertions.within;
  * security chain) against real PostgreSQL and Redis (Testcontainers) and
  * verifies the security posture over plain HTTP:</p>
  * <ul>
- *   <li>the public paths — POST /api/auth/login and GET
- *       /.well-known/jwks.json — are reachable without authentication;</li>
+ *   <li>the public paths — POST /api/auth/register, POST /api/auth/login and
+ *       GET /.well-known/jwks.json — are reachable without authentication;</li>
  *   <li>every other path stays deny-by-default and answers 401 or 403
  *       (for GET and for POST);</li>
  *   <li>a request with a valid, unexpired RS256 token whose kid is published
@@ -70,6 +72,15 @@ import static org.assertj.core.api.Assertions.within;
  *   <li>an authenticated caller whose roles do not grant the authority
  *       required by a protected endpoint is rejected with a 403 RFC 7807
  *       problem response carrying the stable FORBIDDEN code;</li>
+ *   <li>the three session-management endpoints — POST /api/auth/refresh,
+ *       POST /api/auth/logout and POST /api/auth/logout-all — require a
+ *       valid access token (deny-by-default) and answer 401 with the
+ *       consistent RFC 7807 problem response when called without one;</li>
+ *   <li>the revocation-aware validation filter rejects blacklisted tokens:
+ *       POST /api/auth/logout with a valid access token returns 204, writes
+ *       {@code jwt:blacklist:{jti}} with TTL = exp - now, and the same access
+ *       token is rejected with 401 on the next protected request, while a
+ *       duplicate logout still returns 204 idempotently;</li>
  *   <li>no server-side session is ever created — no Set-Cookie/JSESSIONID is
  *       returned by any response (STATELESS policy).</li>
  * </ul>
@@ -77,18 +88,28 @@ import static org.assertj.core.api.Assertions.within;
  * <p>{@code @AutoConfigureObservability} opts this test context back into
  * metrics export (Spring Boot disables it in test contexts by default), so the
  * protected {@code /actuator/prometheus} surface is actually mapped and its
- * scrape exposes the JWT validation-outcome counters recorded by the
- * filter.</p>
+ * scrape exposes the JWT validation-outcome and revocation-rejection counters
+ * recorded by the filter.</p>
  */
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 @AutoConfigureObservability
 class SecurityConfigIntegrationTest {
 
+    private static final String REGISTRATION_ENDPOINT = "/api/auth/register";
     private static final String LOGIN_ENDPOINT = "/api/auth/login";
+    private static final String REFRESH_ENDPOINT = "/api/auth/refresh";
+    private static final String LOGOUT_ENDPOINT = "/api/auth/logout";
+    private static final String LOGOUT_ALL_ENDPOINT = "/api/auth/logout-all";
     private static final String JWKS_ENDPOINT = "/.well-known/jwks.json";
     private static final String OPS_ENDPOINT = "/actuator/prometheus";
     private static final String INTERNAL_VALIDATE_ENDPOINT = "/internal/auth/validate";
+
+    /**
+     * Redis key prefix of the access-token blacklist written by logout and
+     * consulted by the revocation-aware validation filter.
+     */
+    private static final String BLACKLIST_KEY_PREFIX = "jwt:blacklist:";
 
     /**
      * Vault is disabled in tests, so the internal service-identity filter falls
@@ -100,7 +121,7 @@ class SecurityConfigIntegrationTest {
 
     /**
      * Representative non-public paths: the protected user surface, the
-     * planned-but-unimplemented auth endpoints, an internal path, and the
+     * session-management refresh endpoint, an internal path, and the
      * actuator / docs surfaces that are not under /actuator/health/**.
      */
     private static final List<String> PROTECTED_GET_PATHS = List.of(
@@ -146,6 +167,13 @@ class SecurityConfigIntegrationTest {
 
     @Autowired
     private ObjectMapper objectMapper;
+
+    /**
+     * Direct access to the same Redis instance the application's revocation
+     * store writes to — used to observe the blacklist entry and its TTL.
+     */
+    @Autowired
+    private StringRedisTemplate stringRedisTemplate;
 
     /**
      * The application's own token-issuance pipeline — used to mint RS256
@@ -344,9 +372,9 @@ class SecurityConfigIntegrationTest {
         String tamperedToken = tamperSignature(issueAccessToken.issue(userId, List.of("USER"), "FREE").value());
 
         assertUnauthorizedProblem(getWithBearer("/api/users/me", expiredToken),
-                "TOKEN_EXPIRED", "the expired but validly-signed token");
+                "TOKEN_EXPIRED", "the expired but validly-signed token", "/api/users/me");
         assertUnauthorizedProblem(getWithBearer("/api/users/me", tamperedToken),
-                "INVALID_TOKEN", "the tampered-signature token");
+                "INVALID_TOKEN", "the tampered-signature token", "/api/users/me");
     }
 
     @Test
@@ -385,6 +413,169 @@ class SecurityConfigIntegrationTest {
         assertNoSessionCookieIssued(response, "GET " + OPS_ENDPOINT + " with a USER-role token");
     }
 
+    @Test
+    void When_Logout_Is_Called_Then_Current_Access_Token_Is_Blacklisted_And_Rejected_On_Next_Protected_Request()
+            throws Exception {
+        String userId = UUID.randomUUID().toString();
+        AccessToken accessToken = issueAccessToken.issue(userId, List.of("USER"), "FREE");
+        String compactToken = accessToken.value();
+
+        SignedJWT jwt = SignedJWT.parse(compactToken);
+        String jti = jwt.getJWTClaimsSet().getJWTID();
+        assertThat(jti)
+                .as("the minted access token must carry a jti — the future blacklist key")
+                .isNotBlank();
+
+        String blacklistKey = BLACKLIST_KEY_PREFIX + jti;
+        assertThat(stringRedisTemplate.hasKey(blacklistKey))
+                .as("a freshly issued access token must not be blacklisted yet")
+                .isFalse();
+
+        String logoutBody = "{\"refreshToken\": \"some-opaque-refresh-token-material\"}";
+
+        // ---- POST /api/auth/logout with a valid access token returns 204 ----
+        Instant justBeforeLogout = Instant.now();
+        ResponseEntity<String> logout = postWithBearer(LOGOUT_ENDPOINT, compactToken, logoutBody);
+        assertThat(logout.getStatusCode())
+                .as("POST %s with a valid access token must return 204 No Content", LOGOUT_ENDPOINT)
+                .isEqualTo(HttpStatus.NO_CONTENT);
+        assertThat(logout.getBody())
+                .as("the 204 logout response must not carry a body")
+                .isNullOrEmpty();
+        assertNoSessionCookieIssued(logout, "POST " + LOGOUT_ENDPOINT + " with a valid access token");
+
+        // ---- logout wrote jwt:blacklist:{jti} with TTL = exp - now ----
+        assertThat(stringRedisTemplate.hasKey(blacklistKey))
+                .as("logout must write %s for the caller's access-token jti", blacklistKey)
+                .isTrue();
+        Long ttlSeconds = stringRedisTemplate.getExpire(blacklistKey, TimeUnit.SECONDS);
+        assertThat(ttlSeconds)
+                .as("the blacklist entry must carry a positive TTL so it expires with the token")
+                .isNotNull()
+                .isPositive();
+        long expectedRemainingSeconds =
+                Duration.between(justBeforeLogout, accessToken.expiresAt()).toSeconds();
+        assertThat(ttlSeconds)
+                .as("the blacklist TTL must equal the token's remaining lifetime (exp - now); "
+                        + "expected about %d seconds", expectedRemainingSeconds)
+                .isCloseTo(expectedRemainingSeconds, within(30L));
+        assertThat(ttlSeconds)
+                .as("the blacklist TTL must never exceed the token's total 15-minute lifetime")
+                .isLessThanOrEqualTo(900L);
+
+        // ---- the same access token is rejected with 401 on the next protected request ----
+        // The token's signature and exp are still perfectly valid, so these 401s can
+        // only come from the revocation check inside the validation filter.
+        assertUnauthorizedProblem(getWithBearer("/api/users/me", compactToken),
+                "INVALID_TOKEN", "the blacklisted access token", "/api/users/me");
+        assertUnauthorizedProblem(postWithBearer(REFRESH_ENDPOINT, compactToken, logoutBody),
+                "INVALID_TOKEN", "the blacklisted access token", REFRESH_ENDPOINT);
+
+        // ---- a duplicate logout still returns 204 idempotently ----
+        // A second, still-valid access token for the same caller (another session /
+        // a retried logout after a refresh) repeating the very same logout request:
+        // the already-handled state must never turn into an error.
+        AccessToken secondAccessToken = issueAccessToken.issue(userId, List.of("USER"), "FREE");
+        ResponseEntity<String> duplicateLogout =
+                postWithBearer(LOGOUT_ENDPOINT, secondAccessToken.value(), logoutBody);
+        assertThat(duplicateLogout.getStatusCode())
+                .as("a duplicate logout must stay idempotent and return 204 again")
+                .isEqualTo(HttpStatus.NO_CONTENT);
+        assertNoSessionCookieIssued(duplicateLogout, "duplicate POST " + LOGOUT_ENDPOINT);
+
+        // The repeated logout re-ran the (idempotent) blacklist write for its own
+        // token without any error — observable in the store.
+        assertThat(stringRedisTemplate.hasKey(
+                BLACKLIST_KEY_PREFIX + SignedJWT.parse(secondAccessToken.value())
+                        .getJWTClaimsSet().getJWTID()))
+                .as("the duplicate logout must harmlessly blacklist its own token as well")
+                .isTrue();
+
+        // ---- the revocation-aware validation filter recorded the rejections ----
+        // Both blacklisted-token requests above incremented the revocation-rejection
+        // counter, proving the 401s were blacklist hits rather than signature or
+        // expiry failures.
+        AccessToken adminToken = issueAccessToken.issue(UUID.randomUUID().toString(), List.of("ADMIN"), "FREE");
+        ResponseEntity<String> scrape = getWithBearer(OPS_ENDPOINT, adminToken.value());
+        assertThat(scrape.getStatusCode())
+                .as("a fresh ADMIN token must still be able to scrape the ops surface")
+                .isEqualTo(HttpStatus.OK);
+        Double revocationRejections = extractCounterValueByName(
+                scrape.getBody(), "auth_revocation_rejections_total");
+        assertThat(revocationRejections)
+                .as("the two requests carrying the blacklisted access token must have been "
+                        + "counted as revocation rejections by the validation filter")
+                .isGreaterThanOrEqualTo(2.0);
+    }
+
+    @Test
+    void When_Refresh_Logout_Or_Logout_All_Is_Called_Without_Access_Token_Then_401_Is_Returned() {
+        // ---- the three session-management endpoints sit behind the deny-by-default chain ----
+        ResponseEntity<String> refresh = postJson(
+                REFRESH_ENDPOINT, "{\"refreshToken\": \"some-opaque-refresh-token-material\"}");
+        assertProtectedByProblem401(refresh, REFRESH_ENDPOINT);
+
+        ResponseEntity<String> logout = postJson(
+                LOGOUT_ENDPOINT, "{\"refreshToken\": \"some-opaque-refresh-token-material\"}");
+        assertProtectedByProblem401(logout, LOGOUT_ENDPOINT);
+
+        ResponseEntity<String> logoutAll =
+                restTemplate.postForEntity(LOGOUT_ALL_ENDPOINT, null, String.class);
+        assertProtectedByProblem401(logoutAll, LOGOUT_ALL_ENDPOINT);
+
+        // ---- registration, login, and JWKS remain the unauthenticated surface ----
+        // Each public path is probed with a payload that, once it reaches the MVC
+        // layer, can only be answered by the endpoint itself (400 validation
+        // problem carrying the endpoint as its instance) — proof the filter chain
+        // let it through rather than blocking it.
+        ResponseEntity<String> register = postJson(REGISTRATION_ENDPOINT, "{}");
+        assertThat(register.getStatusCode())
+                .as("unauthenticated POST %s must stay reachable (permitAll)", REGISTRATION_ENDPOINT)
+                .isNotIn(HttpStatus.UNAUTHORIZED, HttpStatus.FORBIDDEN);
+        assertThat(register.getStatusCode())
+                .as("the empty registration payload must be answered by the endpoint's own validation")
+                .isEqualTo(HttpStatus.BAD_REQUEST);
+        assertThat(register.getHeaders().getContentType()).isNotNull();
+        assertThat(register.getHeaders().getContentType()
+                .isCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .as("the reached endpoint must answer with an RFC 7807 problem body")
+                .isTrue();
+        JsonNode registerProblem = readJson(register);
+        assertThat(registerProblem.get("status").asInt()).isEqualTo(400);
+        assertThat(registerProblem.get("instance").asText())
+                .as("the problem instance proves the request reached the registration endpoint")
+                .isEqualTo(REGISTRATION_ENDPOINT);
+        assertNoSessionCookieIssued(register, "POST " + REGISTRATION_ENDPOINT + " without a token");
+
+        HttpHeaders loginHeaders = new HttpHeaders();
+        loginHeaders.setContentType(MediaType.APPLICATION_JSON);
+        ResponseEntity<String> login = restTemplate.postForEntity(
+                LOGIN_ENDPOINT, new HttpEntity<>("{}", loginHeaders), String.class);
+        assertThat(login.getStatusCode())
+                .as("unauthenticated POST %s must stay reachable (permitAll)", LOGIN_ENDPOINT)
+                .isNotIn(HttpStatus.UNAUTHORIZED, HttpStatus.FORBIDDEN);
+        assertThat(login.getHeaders().getContentType()).isNotNull();
+        assertThat(login.getHeaders().getContentType()
+                .isCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .as("the reached endpoint must answer with an RFC 7807 problem body")
+                .isTrue();
+        JsonNode loginProblem = readJson(login);
+        assertThat(loginProblem.get("status").asInt()).isEqualTo(400);
+        assertThat(loginProblem.get("instance").asText())
+                .as("the problem instance proves the request reached the login endpoint")
+                .isEqualTo(LOGIN_ENDPOINT);
+        assertNoSessionCookieIssued(login, "POST " + LOGIN_ENDPOINT + " without a token");
+
+        ResponseEntity<String> jwks = restTemplate.getForEntity(JWKS_ENDPOINT, String.class);
+        assertThat(jwks.getStatusCode())
+                .as("unauthenticated GET %s must stay reachable and answer 200 (permitAll)", JWKS_ENDPOINT)
+                .isEqualTo(HttpStatus.OK);
+        assertThat(parseJwks(jwks).getKeys())
+                .as("the JWKS document must still publish the active signing key without authentication")
+                .isNotEmpty();
+        assertNoSessionCookieIssued(jwks, "GET " + JWKS_ENDPOINT + " without a token");
+    }
+
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
@@ -407,11 +598,65 @@ class SecurityConfigIntegrationTest {
     }
 
     /**
+     * Sends a JSON POST request with an {@code Authorization: Bearer} header —
+     * the shape used by the authenticated session-management endpoints.
+     */
+    private ResponseEntity<String> postWithBearer(String path, String token, String jsonBody) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.setBearerAuth(token);
+        return restTemplate.exchange(path, HttpMethod.POST, new HttpEntity<>(jsonBody, headers), String.class);
+    }
+
+    /**
+     * Sends an unauthenticated JSON POST request.
+     */
+    private ResponseEntity<String> postJson(String path, String jsonBody) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        return restTemplate.postForEntity(path, new HttpEntity<>(jsonBody, headers), String.class);
+    }
+
+    /**
+     * Asserts that a session-management endpoint called without an access token
+     * is rejected by the deny-by-default filter chain with the consistent 401
+     * RFC 7807 problem response.
+     */
+    private void assertProtectedByProblem401(ResponseEntity<String> response, String path) {
+        assertThat(response.getStatusCode())
+                .as("unauthenticated POST %s must be rejected with 401 by the deny-by-default "
+                        + "filter chain (the endpoint requires a valid access token)", path)
+                .isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(response.getHeaders().getContentType()).isNotNull();
+        assertThat(response.getHeaders().getContentType()
+                .isCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .as("the rejection must render the consistent RFC 7807 application/problem+json body")
+                .isTrue();
+
+        JsonNode problem = readJson(response);
+        assertThat(problem.get("status").asInt())
+                .as("the problem body must report the 401 status")
+                .isEqualTo(401);
+        assertThat(problem.get("code").asText())
+                .as("the problem body must carry the stable INVALID_TOKEN code")
+                .isEqualTo("INVALID_TOKEN");
+        assertThat(problem.get("instance").asText())
+                .as("the problem instance must point at the rejected endpoint")
+                .isEqualTo(path);
+        String detail = problem.get("detail").asText();
+        assertThat(detail)
+                .as("the 401 detail must stay generic and non-empty")
+                .isNotBlank();
+        assertNoSessionCookieIssued(response, "POST " + path + " without an access token");
+    }
+
+    /**
      * Asserts a consistent 401 RFC 7807 problem response with the expected
      * stable code and generic detail text that does not disclose the failure
-     * reason (expiry, tampering, unknown key, ...).
+     * reason (expiry, tampering, unknown key, revocation, ...).
      */
-    private void assertUnauthorizedProblem(ResponseEntity<String> response, String expectedCode, String tokenKind) {
+    private void assertUnauthorizedProblem(ResponseEntity<String> response, String expectedCode,
+                                           String tokenKind, String expectedInstance) {
         assertThat(response.getStatusCode())
                 .as("%s must be rejected with 401", tokenKind)
                 .isEqualTo(HttpStatus.UNAUTHORIZED);
@@ -430,7 +675,7 @@ class SecurityConfigIntegrationTest {
                 .isEqualTo(expectedCode);
         assertThat(problem.get("instance").asText())
                 .as("the problem instance must point at the rejected endpoint")
-                .isEqualTo("/api/users/me");
+                .isEqualTo(expectedInstance);
 
         String detail = problem.get("detail").asText();
         assertThat(detail).isNotBlank();
@@ -439,8 +684,10 @@ class SecurityConfigIntegrationTest {
                 .doesNotContain("expire")
                 .doesNotContain("tamper")
                 .doesNotContain("signature")
-                .doesNotContain(" kid");
-        assertNoSessionCookieIssued(response, "GET /api/users/me with " + tokenKind);
+                .doesNotContain(" kid")
+                .doesNotContain("revok")
+                .doesNotContain("blacklist");
+        assertNoSessionCookieIssued(response, "request to " + expectedInstance + " with " + tokenKind);
     }
 
     /**
@@ -471,6 +718,24 @@ class SecurityConfigIntegrationTest {
                         meterName, outcome)
                 .isTrue();
         return Double.parseDouble(matcher.group(1));
+    }
+
+    /**
+     * Extracts the value of a Prometheus counter line by meter name alone,
+     * tolerating any tag set on the line (common tags such as
+     * {@code application} and {@code environment} are applied to every
+     * meter), e.g.
+     * {@code auth_revocation_rejections_total{application="auth-service",...} 2.0}.
+     */
+    private Double extractCounterValueByName(String prometheusBody, String meterName) {
+        Pattern pattern = Pattern.compile("^" + Pattern.quote(meterName)
+                        + "(\\{[^}]*})?\\s+([0-9]+(?:\\.[0-9]+)?)\\s*$",
+                Pattern.MULTILINE);
+        Matcher matcher = pattern.matcher(prometheusBody);
+        assertThat(matcher.find())
+                .as("the Prometheus scrape must expose the %s counter", meterName)
+                .isTrue();
+        return Double.parseDouble(matcher.group(2));
     }
 
     private JsonNode readJson(ResponseEntity<String> response) {
