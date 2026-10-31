@@ -15,6 +15,7 @@ import org.springframework.http.MediaType;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
@@ -31,6 +32,7 @@ import java.util.List;
  * {@code /internal/*} passes. On failure it rejects with a 401
  * INVALID_INTERNAL_CREDENTIAL problem response before any token processing.</p>
  */
+@Component
 public class InternalServiceIdentityFilter extends OncePerRequestFilter {
 
     private static final Logger log = LoggerFactory.getLogger(InternalServiceIdentityFilter.class);
