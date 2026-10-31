@@ -2,6 +2,7 @@ package com.platform.auth.common.error;
 
 import com.platform.auth.authentication.application.AccountLockedException;
 import com.platform.auth.authentication.application.InvalidCredentialsException;
+import com.platform.auth.common.security.TokenValidationException;
 import com.platform.auth.credential.domain.WeakPasswordException;
 import com.platform.auth.observability.AuthMetrics;
 import com.platform.auth.user.application.EmailAlreadyRegisteredException;
@@ -76,7 +77,7 @@ public class GlobalExceptionHandler {
                                                        HttpServletRequest request) {
         String instance = request.getRequestURI();
         ApiProblem problem = ApiProblem.of(
-                ErrorCode.EMAIL_ALREADY_REGISTERED,
+                ErrorCode.EMAIL_OWNED,
                 "An account with the provided email could not be created.",
                 instance);
         return ResponseEntity.status(HttpStatus.CONFLICT)
@@ -127,6 +128,25 @@ public class GlobalExceptionHandler {
         String instance = request.getRequestURI();
         ApiProblem problem = ApiProblem.locked(ex.lockedUntil(), instance);
         return ResponseEntity.status(HttpStatus.LOCKED)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    /**
+     * Maps token verification failures surfacing outside the filter chain (e.g.
+     * the internal validate endpoint) to a 401 problem carrying the exception's
+     * stable code (INVALID_TOKEN or TOKEN_EXPIRED). Detail text stays generic.
+     */
+    @ExceptionHandler(TokenValidationException.class)
+    public ResponseEntity<ApiProblem> onTokenValidation(TokenValidationException ex,
+                                                        HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        ErrorCode code = TokenValidationException.CODE_EXPIRED.equals(ex.code())
+                ? ErrorCode.TOKEN_EXPIRED
+                : ErrorCode.INVALID_TOKEN;
+        ApiProblem problem = ApiProblem.of(code,
+                "Authentication failed. The supplied token is not valid.", instance);
+        return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                 .contentType(MediaType.APPLICATION_PROBLEM_JSON)
                 .body(problem);
     }

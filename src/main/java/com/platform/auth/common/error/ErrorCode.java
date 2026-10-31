@@ -7,11 +7,16 @@ package com.platform.auth.common.error;
 public enum ErrorCode {
 
     VALIDATION_ERROR("VALIDATION_ERROR", 400, "Validation Error"),
-    WEAK_PASSWORD("WEAK_PASSWORD", 400, "Weak Password"),
-    EMAIL_ALREADY_REGISTERED("EMAIL_ALREADY_REGISTERED", 409, "Email Already Registered"),
+    WEAK_PASSWORD("WEAK_PASSWORD", 400, "Validation Error"),
+    EMAIL_OWNED("EMAIL_ALREADY_REGISTERED", 409, "Email Already Registered"),
     INVALID_CREDENTIALS("INVALID_CREDENTIALS", 401, "Authentication failed"),
     ACCOUNT_LOCKED("ACCOUNT_LOCKED", 423, "Account Locked"),
-    INTERNAL_ERROR("INTERNAL_ERROR", 500, "Internal Error");
+    INTERNAL_ERROR("INTERNAL_ERROR", 500, "Internal Error"),
+    INVALID_TOKEN("INVALID_TOKEN", 401, "Authentication failed"),
+    TOKEN_EXPIRED("TOKEN_EXPIRED", 401, "Authentication failed"),
+    FORBIDDEN("FORBIDDEN", 403, "Forbidden"),
+    INVALID_INTERNAL_CREDENTIAL("INVALID_INTERNAL_CREDENTIAL", 401, "Authentication failed"),
+    UNSUPPORTED_API_VERSION("UNSUPPORTED_API_VERSION", 400, "Unsupported API Version");
 
     private final String code;
     private final int httpStatus;
@@ -23,30 +28,27 @@ public enum ErrorCode {
         this.title = title;
     }
 
-    /**
-     * Returns the stable wire value of the code.
-     *
-     * @return the stable wire value of the code
-     */
     public String code() {
         return code;
     }
 
-    /**
-     * Returns the HTTP status associated with this error code.
-     *
-     * @return the HTTP status
-     */
     public int httpStatus() {
         return httpStatus;
     }
 
-    /**
-     * Returns the human-readable title for RFC 7807 problem responses.
-     *
-     * @return the title
-     */
     public String title() {
         return title;
+    }
+
+    public static ErrorCode fromCode(String code) {
+        if (code == null) {
+            return null;
+        }
+        for (ErrorCode candidate : values()) {
+            if (candidate.code.equals(code)) {
+                return candidate;
+            }
+        }
+        return null;
     }
 }

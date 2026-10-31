@@ -91,3 +91,7 @@ auth:
     key-id: ${AUTH_TOKEN_KEY_ID:auth-key-1}
     vault-signing-key-path: ${AUTH_TOKEN_VAULT_PATH:secret/data/auth/signing-key}
     jwks-cache-max-age: PT1H
+    jwks-uri: ${AUTH_JWKS_URI:http://localhost:8081/.well-known/jwks.json}
+  internal:
+    internal-key-vault-path: ${AUTH_INTERNAL_KEY_VAULT_PATH:secret/data/auth/internal-key}
+    supported-api-versions: ${AUTH_INTERNAL_SUPPORTED_VERSIONS:v1}

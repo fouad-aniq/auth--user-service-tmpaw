@@ -69,6 +69,23 @@ public final class ApiProblem {
     }
 
     /**
+     * Builds a problem from a raw stable code string. Unknown codes fall back to
+     * the generic INTERNAL_ERROR problem so the response contract is never broken.
+     *
+     * @param code     the stable wire code
+     * @param detail   a safe, non-enumerating message
+     * @param instance the request instance
+     * @return the problem detail
+     */
+    public static ApiProblem ofCode(String code, String detail, String instance) {
+        ErrorCode resolved = ErrorCode.fromCode(code);
+        if (resolved == null) {
+            resolved = ErrorCode.INTERNAL_ERROR;
+        }
+        return of(resolved, detail, instance);
+    }
+
+    /**
      * Builds the 423 ACCOUNT_LOCKED problem carrying the {@code lockedUntil} timestamp.
      * Only reachable after a correct password was supplied.
      *

@@ -4,6 +4,12 @@
 
     <springProperty scope='context' name='appName' source='spring.application.name' defaultValue='auth-service'/>
 
+    <!-- Registers the secret-redaction conversion rule so raw bearer tokens,
+         compact JWS shapes, and internal service key material are masked before
+         the structured line is shipped to Loki. -->
+    <conversionRule conversionWord='redactedMsg'
+                    converterClass='com.platform.auth.observability.SecretRedactionConverter'/>
+
     <!-- Structured JSON console appender for Loki ingestion.
          correlationId is populated by CorrelationIdFilter; traceId/spanId by the Micrometer Tracing OTel bridge. -->
     <appender name='JSON_CONSOLE' class='ch.qos.logback.core.ConsoleAppender'>
@@ -23,7 +29,7 @@
     <!-- Plain-text fallback for local development when JSON logging is disabled. -->
     <appender name='CONSOLE' class='ch.qos.logback.core.ConsoleAppender'>
         <encoder>
-            <pattern>%d{ISO8601} %-5level [%X{correlationId:-}] [traceId=%X{traceId:-} spanId=%X{spanId:-}] %logger{36} - %msg%n</pattern>
+            <pattern>%d{ISO8601} %-5level [%X{correlationId:-}] [traceId=%X{traceId:-} spanId=%X{spanId:-}] %logger{36} - %redactedMsg%n</pattern>
         </encoder>
     </appender>
 

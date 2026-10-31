@@ -20,6 +20,7 @@ public class TokenProperties {
     private String keyId = "auth-key-1";
     private String vaultSigningKeyPath = "secret/data/auth/signing-key";
     private Duration jwksCacheMaxAge = Duration.ofHours(1);
+    private String jwksUri = "http://localhost:8081/.well-known/jwks.json";
 
     public Duration getAccessTokenTtl() {
         return accessTokenTtl;
@@ -59,5 +60,13 @@ public class TokenProperties {
 
     public void setJwksCacheMaxAge(Duration jwksCacheMaxAge) {
         this.jwksCacheMaxAge = jwksCacheMaxAge;
+    }
+
+    public String getJwksUri() {
+        return jwksUri;
+    }
+
+    public void setJwksUri(String jwksUri) {
+        this.jwksUri = jwksUri;
     }
 }

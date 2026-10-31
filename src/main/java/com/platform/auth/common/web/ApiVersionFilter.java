@@ -3,6 +3,7 @@ package com.platform.auth.common.web;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.auth.common.error.ApiProblem;
 import com.platform.auth.common.error.ErrorCode;
+import com.platform.auth.config.InternalProperties;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.ServletRequest;
@@ -15,12 +16,16 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.filter.GenericFilterBean;
 
 import java.io.IOException;
-import java.util.Set;
 
 /**
- * Reads the {@code X-API-Version} header on internal paths, rejects unsupported versions
- * with a stable RFC 7807 problem response, and exposes the resolved version downstream
- * via a request attribute so internal controllers can branch on it if needed.
+ * Reads the {@code X-API-Version} header on internal paths, rejects missing or
+ * unsupported versions with a stable RFC 7807 problem response carrying the
+ * {@code UNSUPPORTED_API_VERSION} code before any token processing, and exposes
+ * the resolved version downstream via a request attribute.
+ *
+ * <p>Older versions remain supported for the agreed 90-day platform
+ * deprecation window; the supported set is externalized through
+ * {@code auth.internal.supported-api-versions}.</p>
  */
 @Component
 public class ApiVersionFilter extends GenericFilterBean {
@@ -29,13 +34,12 @@ public class ApiVersionFilter extends GenericFilterBean {
     public static final String RESOLVED_API_VERSION_ATTRIBUTE = "resolvedApiVersion";
     public static final String INTERNAL_PATH_PREFIX = "/internal/";
 
-    private static final String DEFAULT_VERSION = "v1";
-    private static final Set<String> SUPPORTED_VERSIONS = Set.of("v1");
-
     private final ObjectMapper objectMapper;
+    private final InternalProperties internalProperties;
 
-    public ApiVersionFilter(ObjectMapper objectMapper) {
+    public ApiVersionFilter(ObjectMapper objectMapper, InternalProperties internalProperties) {
         this.objectMapper = objectMapper;
+        this.internalProperties = internalProperties;
     }
 
     @Override
@@ -47,31 +51,21 @@ public class ApiVersionFilter extends GenericFilterBean {
         String path = httpRequest.getRequestURI();
         if (path != null && path.startsWith(INTERNAL_PATH_PREFIX)) {
             String requestedVersion = httpRequest.getHeader(API_VERSION_HEADER);
-            String resolvedVersion = resolveVersion(requestedVersion);
-            if (resolvedVersion == null) {
-                rejectUnsupportedVersion(httpRequest, httpResponse, requestedVersion);
+            if (!internalProperties.isSupported(requestedVersion)) {
+                rejectUnsupportedVersion(httpRequest, httpResponse);
                 return;
             }
-            httpRequest.setAttribute(RESOLVED_API_VERSION_ATTRIBUTE, resolvedVersion);
+            httpRequest.setAttribute(RESOLVED_API_VERSION_ATTRIBUTE, requestedVersion.trim());
         }
 
         chain.doFilter(request, response);
     }
 
-    private String resolveVersion(String requestedVersion) {
-        if (requestedVersion == null || requestedVersion.isBlank()) {
-            return DEFAULT_VERSION;
-        }
-        String trimmed = requestedVersion.trim();
-        return SUPPORTED_VERSIONS.contains(trimmed) ? trimmed : null;
-    }
-
     private void rejectUnsupportedVersion(HttpServletRequest request,
-                                          HttpServletResponse response,
-                                          String requestedVersion) throws IOException {
+                                          HttpServletResponse response) throws IOException {
         String instance = request.getRequestURI();
-        String detail = "The requested API version is not supported.";
-        ApiProblem problem = ApiProblem.of(ErrorCode.VALIDATION_ERROR, detail, instance);
+        ApiProblem problem = ApiProblem.of(ErrorCode.UNSUPPORTED_API_VERSION,
+                "The requested API version is not supported.", instance);
         response.setStatus(HttpStatus.BAD_REQUEST.value());
         response.setContentType(MediaType.APPLICATION_PROBLEM_JSON_VALUE);
         response.setCharacterEncoding("UTF-8");
