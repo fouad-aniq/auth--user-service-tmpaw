@@ -5,13 +5,23 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.jwk.JWK;
 import com.nimbusds.jose.jwk.JWKSet;
+import com.nimbusds.jwt.SignedJWT;
+import com.platform.auth.common.security.InternalServiceIdentityFilter;
+import com.platform.auth.common.web.ApiVersionFilter;
+import com.platform.auth.token.application.IssueAccessToken;
+import com.platform.auth.token.domain.AccessToken;
+import com.platform.auth.token.domain.TokenClaims;
+import com.platform.auth.token.domain.TokenId;
+import com.platform.auth.token.domain.TokenSigner;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.actuate.observability.AutoConfigureObservability;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -23,33 +33,70 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.within;
 
 /**
  * Integration test for the stateless, deny-by-default Spring Security filter
- * chain ({@code com.platform.auth.config.SecurityConfig}) after the login and
- * JWKS endpoints were added to the public surface.
+ * chain ({@code com.platform.auth.config.SecurityConfig}) and the JWT
+ * authentication filter behaviour on protected endpoints.
  *
  * <p>Boots the complete application (web server, JPA, Flyway migrations,
  * security chain) against real PostgreSQL and Redis (Testcontainers) and
- * verifies the security posture over plain unauthenticated HTTP:</p>
+ * verifies the security posture over plain HTTP:</p>
  * <ul>
- *   <li>the newly opened paths — POST /api/auth/login and GET
+ *   <li>the public paths — POST /api/auth/login and GET
  *       /.well-known/jwks.json — are reachable without authentication;</li>
  *   <li>every other path stays deny-by-default and answers 401 or 403
  *       (for GET and for POST);</li>
+ *   <li>a request with a valid, unexpired RS256 token whose kid is published
+ *       in the JWKS is accepted, the security context is populated with the
+ *       caller's identity (sub, roles, tier), and the request is authorized
+ *       with the authorities derived from the verified roles claim;</li>
+ *   <li>expired or tampered-signature tokens are rejected with a consistent
+ *       401 RFC 7807 problem response carrying the stable TOKEN_EXPIRED /
+ *       INVALID_TOKEN codes and generic detail text that never discloses the
+ *       failure reason;</li>
+ *   <li>an authenticated caller whose roles do not grant the authority
+ *       required by a protected endpoint is rejected with a 403 RFC 7807
+ *       problem response carrying the stable FORBIDDEN code;</li>
  *   <li>no server-side session is ever created — no Set-Cookie/JSESSIONID is
  *       returned by any response (STATELESS policy).</li>
  * </ul>
+ *
+ * <p>{@code @AutoConfigureObservability} opts this test context back into
+ * metrics export (Spring Boot disables it in test contexts by default), so the
+ * protected {@code /actuator/prometheus} surface is actually mapped and its
+ * scrape exposes the JWT validation-outcome counters recorded by the
+ * filter.</p>
  */
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
+@AutoConfigureObservability
 class SecurityConfigIntegrationTest {
 
     private static final String LOGIN_ENDPOINT = "/api/auth/login";
     private static final String JWKS_ENDPOINT = "/.well-known/jwks.json";
+    private static final String OPS_ENDPOINT = "/actuator/prometheus";
+    private static final String INTERNAL_VALIDATE_ENDPOINT = "/internal/auth/validate";
+
+    /**
+     * Vault is disabled in tests, so the internal service-identity filter falls
+     * back to the documented development key and the internal surface accepts
+     * it as a valid service credential.
+     */
+    private static final String DEV_INTERNAL_KEY = "dev-internal-key";
+    private static final String SUPPORTED_API_VERSION = "v1";
 
     /**
      * Representative non-public paths: the protected user surface, the
@@ -99,6 +146,21 @@ class SecurityConfigIntegrationTest {
 
     @Autowired
     private ObjectMapper objectMapper;
+
+    /**
+     * The application's own token-issuance pipeline — used to mint RS256
+     * tokens signed with the active signing key (so their kid is present in
+     * the JWKS cache) exactly like a real login would.
+     */
+    @Autowired
+    private IssueAccessToken issueAccessToken;
+
+    /**
+     * The domain signing port — used to mint a validly-signed token with
+     * custom issue/expiry times for the expired-token rejection case.
+     */
+    @Autowired
+    private TokenSigner tokenSigner;
 
     /**
      * Replaces the default JDK {@code HttpURLConnection} request factory with
@@ -194,6 +256,221 @@ class SecurityConfigIntegrationTest {
                     .isIn(HttpStatus.UNAUTHORIZED, HttpStatus.FORBIDDEN);
             assertNoSessionCookieIssued(response, "POST " + path);
         }
+    }
+
+    @Test
+    void When_Request_Has_Valid_Bearer_Token_Then_Security_Context_Is_Populated_And_Request_Succeeds()
+            throws Exception {
+        String userId = UUID.randomUUID().toString();
+        AccessToken accessToken = issueAccessToken.issue(userId, List.of("ADMIN"), "FREE");
+        String compactToken = accessToken.value();
+
+        // ---- the minted token is a real RS256 JWS whose kid is published in the JWKS ----
+        SignedJWT jwt = SignedJWT.parse(compactToken);
+        assertThat(jwt.getHeader().getAlgorithm())
+                .as("tokens issued by the service must be signed with RS256")
+                .isEqualTo(JWSAlgorithm.RS256);
+        String kid = jwt.getHeader().getKeyID();
+        assertThat(kid).as("the JWS header must carry the active signing key id").isNotBlank();
+        JWKSet jwkSet = parseJwks(restTemplate.getForEntity(JWKS_ENDPOINT, String.class));
+        Set<String> publishedKids = new HashSet<>();
+        jwkSet.getKeys().forEach(key -> publishedKids.add(key.getKeyID()));
+        assertThat(publishedKids)
+                .as("the token's kid must be present in the published JWKS (the source of the JWKS cache)")
+                .contains(kid);
+
+        // ---- the JWT filter accepts the valid token on the protected ops surface ----
+        // /actuator/prometheus requires the ADMIN authority, so a 200 proves the
+        // whole chain end to end: local RS256 verification (signature, kid, exp) via
+        // the cached JWKS, security-context population with the authorities derived
+        // from the verified roles claim, and a successful authorization decision.
+        ResponseEntity<String> accepted = getWithBearer(OPS_ENDPOINT, compactToken);
+        assertThat(accepted.getStatusCode())
+                .as("a valid, unexpired RS256 token with the ADMIN role must be accepted and authorized")
+                .isEqualTo(HttpStatus.OK);
+        assertThat(accepted.getBody()).isNotNull();
+        Double validationSuccessCount = extractCounterValue(accepted.getBody(),
+                "auth_jwt_validation_total", "success");
+        assertThat(validationSuccessCount)
+                .as("the scrape must expose the JWT validation success counter incremented by "
+                        + "this very request (the filter verified the token and populated the "
+                        + "security context before the response was rendered)")
+                .isGreaterThanOrEqualTo(1.0);
+        assertNoSessionCookieIssued(accepted, "GET " + OPS_ENDPOINT + " with a valid bearer token");
+
+        // ---- the verified claims carry exactly the caller's identity data ----
+        // The internal validate endpoint is the service's own reflection of the
+        // verified claim set (it reuses the exact same JwtVerifier and JWKS cache
+        // as the filter), so its response proves the principal the security context
+        // is populated with: sub -> userId, the roles, and the tier.
+        HttpHeaders internalHeaders = new HttpHeaders();
+        internalHeaders.set(InternalServiceIdentityFilter.INTERNAL_KEY_HEADER, DEV_INTERNAL_KEY);
+        internalHeaders.set(ApiVersionFilter.API_VERSION_HEADER, SUPPORTED_API_VERSION);
+        ResponseEntity<String> validated = getWithBearer(INTERNAL_VALIDATE_ENDPOINT, compactToken, internalHeaders);
+        assertThat(validated.getStatusCode())
+                .as("the verification of a valid token must succeed")
+                .isEqualTo(HttpStatus.OK);
+        JsonNode principal = readJson(validated);
+        assertThat(principal.get("userId").asText())
+                .as("the verified sub claim must be the caller's userId")
+                .isEqualTo(userId);
+        Set<String> verifiedRoles = new HashSet<>();
+        assertThat(principal.get("roles").isArray()).isTrue();
+        principal.get("roles").forEach(role -> verifiedRoles.add(role.asText()));
+        assertThat(verifiedRoles)
+                .as("the verified roles claim must carry the granted roles")
+                .containsExactly("ADMIN");
+        assertThat(principal.get("tier").asText())
+                .as("the verified tier claim must carry the commercial tier")
+                .isEqualTo("FREE");
+        assertThat(Instant.parse(principal.get("expiresAt").asText()))
+                .as("the verified exp claim must be the token's expiry")
+                .isCloseTo(accessToken.expiresAt(), within(5, ChronoUnit.SECONDS));
+    }
+
+    @Test
+    void When_Request_Has_Expired_Or_Tampered_Token_Then_401_Problem_Response_Is_Returned_With_Stable_Code() {
+        String userId = UUID.randomUUID().toString();
+
+        // ---- (a) an expired but validly-signed token: exp lies 15 minutes in the past ----
+        Instant now = Instant.now();
+        TokenClaims expiredClaims = TokenClaims.of(userId, List.of("USER"), "FREE",
+                now.minus(Duration.ofMinutes(30)), now.minus(Duration.ofMinutes(15)),
+                TokenId.generate());
+        String expiredToken = tokenSigner.sign(expiredClaims).value();
+
+        // ---- (b) a token with a tampered signature: the signature segment of an
+        // otherwise valid token is altered, so RS256 verification must fail ----
+        String tamperedToken = tamperSignature(issueAccessToken.issue(userId, List.of("USER"), "FREE").value());
+
+        assertUnauthorizedProblem(getWithBearer("/api/users/me", expiredToken),
+                "TOKEN_EXPIRED", "the expired but validly-signed token");
+        assertUnauthorizedProblem(getWithBearer("/api/users/me", tamperedToken),
+                "INVALID_TOKEN", "the tampered-signature token");
+    }
+
+    @Test
+    void When_Authenticated_Caller_Lacks_Required_Authority_Then_403_Problem_Response_Is_Returned() {
+        String userId = UUID.randomUUID().toString();
+
+        // A perfectly valid token whose roles do NOT include the ADMIN authority
+        // required by the protected ops surface.
+        AccessToken userToken = issueAccessToken.issue(userId, List.of("USER"), "FREE");
+
+        ResponseEntity<String> response = getWithBearer(OPS_ENDPOINT, userToken.value());
+
+        assertThat(response.getStatusCode())
+                .as("an authenticated caller whose roles lack the required authority must be rejected "
+                        + "with 403 — not 401, because the token itself is valid")
+                .isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(response.getHeaders().getContentType()).isNotNull();
+        assertThat(response.getHeaders().getContentType()
+                .isCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .as("the 403 rejection must render an RFC 7807 application/problem+json body")
+                .isTrue();
+
+        JsonNode problem = readJson(response);
+        assertThat(problem.get("status").asInt())
+                .as("the problem body must report the 403 status")
+                .isEqualTo(403);
+        assertThat(problem.get("code").asText())
+                .as("the problem body must carry the stable FORBIDDEN code")
+                .isEqualTo("FORBIDDEN");
+        assertThat(problem.get("instance").asText())
+                .as("the problem instance must point at the rejected endpoint")
+                .isEqualTo(OPS_ENDPOINT);
+        assertThat(problem.get("detail").asText())
+                .as("the 403 detail must stay generic")
+                .isEqualTo("The caller is not permitted to perform this action.");
+        assertNoSessionCookieIssued(response, "GET " + OPS_ENDPOINT + " with a USER-role token");
+    }
+
+    // ------------------------------------------------------------------
+    // Helpers
+    // ------------------------------------------------------------------
+
+    /**
+     * Sends a GET request with an {@code Authorization: Bearer} header, plus
+     * optional extra headers (used for the internal service credential).
+     */
+    private ResponseEntity<String> getWithBearer(String path, String token) {
+        return getWithBearer(path, token, null);
+    }
+
+    private ResponseEntity<String> getWithBearer(String path, String token, HttpHeaders extraHeaders) {
+        HttpHeaders headers = new HttpHeaders();
+        if (extraHeaders != null) {
+            headers.addAll(extraHeaders);
+        }
+        headers.setBearerAuth(token);
+        return restTemplate.exchange(path, HttpMethod.GET, new HttpEntity<>(headers), String.class);
+    }
+
+    /**
+     * Asserts a consistent 401 RFC 7807 problem response with the expected
+     * stable code and generic detail text that does not disclose the failure
+     * reason (expiry, tampering, unknown key, ...).
+     */
+    private void assertUnauthorizedProblem(ResponseEntity<String> response, String expectedCode, String tokenKind) {
+        assertThat(response.getStatusCode())
+                .as("%s must be rejected with 401", tokenKind)
+                .isEqualTo(HttpStatus.UNAUTHORIZED);
+        assertThat(response.getHeaders().getContentType()).isNotNull();
+        assertThat(response.getHeaders().getContentType()
+                .isCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .as("%s must be rejected with an RFC 7807 application/problem+json body", tokenKind)
+                .isTrue();
+
+        JsonNode problem = readJson(response);
+        assertThat(problem.get("status").asInt())
+                .as("the problem body must report the 401 status")
+                .isEqualTo(401);
+        assertThat(problem.get("code").asText())
+                .as("%s must be rejected with the stable %s code", tokenKind, expectedCode)
+                .isEqualTo(expectedCode);
+        assertThat(problem.get("instance").asText())
+                .as("the problem instance must point at the rejected endpoint")
+                .isEqualTo("/api/users/me");
+
+        String detail = problem.get("detail").asText();
+        assertThat(detail).isNotBlank();
+        assertThat(detail.toLowerCase())
+                .as("the 401 detail must stay generic and never disclose why the token failed")
+                .doesNotContain("expire")
+                .doesNotContain("tamper")
+                .doesNotContain("signature")
+                .doesNotContain(" kid");
+        assertNoSessionCookieIssued(response, "GET /api/users/me with " + tokenKind);
+    }
+
+    /**
+     * Flips the first character of the signature segment of a compact JWS so
+     * the RS256 signature verification fails while the header and claims stay
+     * untouched (a genuinely tampered signature, not a garbage string).
+     */
+    private String tamperSignature(String compactToken) {
+        String[] segments = compactToken.split("\\.");
+        assertThat(segments.length)
+                .as("a compact JWS must have three segments")
+                .isEqualTo(3);
+        char first = segments[2].charAt(0);
+        char replacement = first == 'A' ? 'B' : 'A';
+        return segments[0] + "." + segments[1] + "." + replacement + segments[2].substring(1);
+    }
+
+    /**
+     * Extracts the value of a Prometheus counter line by meter name and
+     * outcome tag, e.g. {@code auth_jwt_validation_total{...,outcome="success",...} 3.0}.
+     */
+    private Double extractCounterValue(String prometheusBody, String meterName, String outcome) {
+        Pattern pattern = Pattern.compile(Pattern.quote(meterName)
+                + "\\{[^}]*outcome=\"" + Pattern.quote(outcome) + "\"[^}]*}\\s+([0-9]+(?:\\.[0-9]+)?)");
+        Matcher matcher = pattern.matcher(prometheusBody);
+        assertThat(matcher.find())
+                .as("the Prometheus scrape must expose the %s counter with outcome=%s",
+                        meterName, outcome)
+                .isTrue();
+        return Double.parseDouble(matcher.group(1));
     }
 
     private JsonNode readJson(ResponseEntity<String> response) {

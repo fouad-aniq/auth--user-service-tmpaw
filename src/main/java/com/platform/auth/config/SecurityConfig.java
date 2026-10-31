@@ -8,6 +8,7 @@ import com.platform.auth.common.security.RestAuthenticationEntryPoint;
 import com.platform.auth.common.web.ApiVersionFilter;
 import com.platform.auth.observability.AuthMetrics;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -32,11 +33,18 @@ import java.util.List;
  * Every other endpoint requires explicit authentication. No server-side session
  * is ever created.</p>
  *
+ * <p>The actuator operational surface beyond the health probes
+ * ({@code /actuator/**}) requires the {@code ADMIN} authority granted from the
+ * verified roles claim of the bearer token, so an authenticated caller whose
+ * roles do not include ADMIN is rejected with a consistent 403 problem
+ * response carrying the stable {@code FORBIDDEN} code.</p>
+ *
  * <p>The internal service-identity filter is registered before the JWT filter
- * on {@code /internal/*} so unauthenticated internal callers are rejected
- * before any token parsing. The JWT filter is registered before
- * {@link UsernamePasswordAuthenticationFilter} so it applies to all protected
- * {@code /api/auth/*} endpoints.</p>
+ * and before the API-version filter on {@code /internal/*} so unauthenticated
+ * internal callers are rejected before any version or token parsing; both
+ * internal filters run only inside the security chain. The JWT filter is
+ * registered before {@link UsernamePasswordAuthenticationFilter} so it applies
+ * to all protected {@code /api/auth/*} endpoints.</p>
  */
 @Configuration
 @EnableWebSecurity
@@ -46,7 +54,9 @@ public class SecurityConfig {
     private static final String LOGIN_ENDPOINT = "/api/auth/login";
     private static final String JWKS_ENDPOINT = "/.well-known/jwks.json";
     private static final String ACTUATOR_HEALTH_ENDPOINTS = "/actuator/health/**";
+    private static final String ACTUATOR_ENDPOINTS = "/actuator/**";
     private static final String INTERNAL_PATH_PATTERN = "/internal/**";
+    private static final String ADMIN_AUTHORITY = "ADMIN";
 
     private final List<String> corsAllowedOrigins;
     private final JwtVerifier jwtVerifier;
@@ -77,9 +87,11 @@ public class SecurityConfig {
     /**
      * Stateless filter chain: CSRF disabled (no cookie-based auth), no server-side
      * session, no form login and no HTTP basic. Only the public authentication
-     * surface and the actuator health probes are public; everything else is
-     * denied by default so unauthenticated requests to non-public endpoints are
-     * rejected.
+     * surface and the actuator health probes are public; the actuator ops surface
+     * additionally requires the ADMIN authority from the verified roles claim so
+     * authenticated-but-underprivileged callers receive the consistent 403
+     * FORBIDDEN problem response; everything else is denied by default so
+     * unauthenticated requests to non-public endpoints are rejected.
      */
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
@@ -101,12 +113,44 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, LOGIN_ENDPOINT).permitAll()
                         .requestMatchers(HttpMethod.GET, JWKS_ENDPOINT).permitAll()
                         .requestMatchers(ACTUATOR_HEALTH_ENDPOINTS).permitAll()
+                        .requestMatchers(ACTUATOR_ENDPOINTS).hasAuthority(ADMIN_AUTHORITY)
                         .requestMatchers(INTERNAL_PATH_PATTERN).authenticated()
                         .anyRequest().authenticated())
-                .addFilterBefore(apiVersionFilter, UsernamePasswordAuthenticationFilter.class)
                 .addFilterBefore(internalServiceIdentityFilter, UsernamePasswordAuthenticationFilter.class)
+                .addFilterBefore(apiVersionFilter, UsernamePasswordAuthenticationFilter.class)
                 .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);
         return http.build();
+    }
+
+    /**
+     * The internal service-identity filter must only run inside the Spring
+     * Security chain — ordered before the API-version filter and the JWT
+     * filter — so a caller without a valid service credential is rejected
+     * with 401 before any version or token processing. Disabling the plain
+     * servlet registration (Spring Boot auto-registers every {@code Filter}
+     * bean) prevents the filter from also running outside the chain, where
+     * its ordering and security-context handling are uncontrolled.
+     */
+    @Bean
+    public FilterRegistrationBean<InternalServiceIdentityFilter> internalServiceIdentityFilterRegistration(
+            InternalServiceIdentityFilter internalServiceIdentityFilter) {
+        FilterRegistrationBean<InternalServiceIdentityFilter> registration =
+                new FilterRegistrationBean<>(internalServiceIdentityFilter);
+        registration.setEnabled(false);
+        return registration;
+    }
+
+    /**
+     * The API-version filter only runs inside the Spring Security chain —
+     * after the internal service-identity filter — so X-API-Version
+     * rejections apply to already-trusted internal callers, never before the
+     * service-credential check.
+     */
+    @Bean
+    public FilterRegistrationBean<ApiVersionFilter> apiVersionFilterRegistration(ApiVersionFilter apiVersionFilter) {
+        FilterRegistrationBean<ApiVersionFilter> registration = new FilterRegistrationBean<>(apiVersionFilter);
+        registration.setEnabled(false);
+        return registration;
     }
 
     /**
