@@ -37,14 +37,20 @@ import java.util.Objects;
  * deny-by-default authorization rules decide the outcome. Verification
  * failures delegate to {@link RestAuthenticationEntryPoint}, which renders the
  * consistent 401 RFC 7807 problem; the filter never throws raw exceptions.
- * Redis unavailability fails closed with the same 401 so a potentially revoked
- * token is never silently accepted.</p>
+ * If the account no longer exists (permission resolution fails), the token is
+ * treated as invalid and rejected with 401 — a suspended/deleted account
+ * cannot act on stale token claims. Redis unavailability fails closed with the
+ * same 401 so a potentially revoked token is never silently accepted. The
+ * filter is skipped on {@code /internal/*} paths: there the bearer token (if
+ * any) is the subject of validation, not the caller's credential, and the
+ * internal service-identity filter has already authenticated the caller.</p>
  */
 public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
     private static final String AUTHORIZATION_HEADER = "Authorization";
     private static final String BEARER_PREFIX = "Bearer ";
     private static final String ROLE_AUTHORITY_PREFIX = "ROLE_";
+    private static final String INTERNAL_PATH_PREFIX = "/internal/";
 
     private final JwtVerifier jwtVerifier;
     private final AuthMetrics authMetrics;
@@ -60,6 +66,18 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
         this.restAuthenticationEntryPoint = Objects.requireNonNull(
                 restAuthenticationEntryPoint, "restAuthenticationEntryPoint must not be null");
         this.permissionResolver = Objects.requireNonNull(permissionResolver, "permissionResolver must not be null");
+    }
+
+    /**
+     * The filter is skipped on {@code /internal/*} paths: there the bearer
+     * token (if any) is the subject of validation, not the caller's
+     * credential, and the internal service-identity filter has already
+     * authenticated the caller.
+     */
+    @Override
+    protected boolean shouldNotFilter(HttpServletRequest request) {
+        String path = request.getRequestURI();
+        return path != null && path.startsWith(INTERNAL_PATH_PREFIX);
     }
 
     @Override
@@ -96,7 +114,18 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
         // Resolve the caller's CURRENT roles and effective permissions from
         // the database; token claims are only a snapshot.
-        ResolvedPermissions resolved = permissionResolver.resolveFor(claims.sub());
+        ResolvedPermissions resolved;
+        try {
+            resolved = permissionResolver.resolveFor(claims.sub());
+        } catch (RuntimeException ex) {
+            // Permission resolution failed (for example the account no longer
+            // exists). Treat the token as invalid and fail closed with 401 so
+            // a suspended/deleted account cannot act on stale token claims.
+            authMetrics.recordJwtValidationInvalidSignature();
+            restAuthenticationEntryPoint.commence(request, response,
+                    new BearerAuthenticationException(ex));
+            return;
+        }
 
         AuthenticatedPrincipal principal = AuthenticatedPrincipal.of(
                 claims.sub(),

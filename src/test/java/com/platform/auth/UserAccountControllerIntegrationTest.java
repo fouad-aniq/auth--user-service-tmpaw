@@ -182,10 +182,13 @@ class UserAccountControllerIntegrationTest {
         String targetPassword = "L1st-Target-Password!";
 
         // ---- callers: an ADMIN (users:read + users:manage via the seeded
-        // role catalogue) and a plain USER lacking both permissions ----
-        UUID adminId = seedUser("admin." + marker + "@example.com", "Root Admin",
+        // role catalogue) and a plain USER lacking both permissions. Their
+        // emails carry a distinct caller marker so they never appear in the
+        // email=<marker> filtered listings of the listed accounts below. ----
+        String callerMarker = "uaadmin-" + UUID.randomUUID().toString().substring(0, 8);
+        UUID adminId = seedUser("admin." + callerMarker + "@example.com", "Root Admin",
                 "Adm1n-Caller-Secret!", "ACTIVE", "FREE", Instant.now(), "USER", "ADMIN");
-        UUID plainUserId = seedUser("plain." + marker + "@example.com", "Plain Caller",
+        UUID plainUserId = seedUser("plain." + callerMarker + "@example.com", "Plain Caller",
                 targetPassword, "ACTIVE", "FREE", Instant.now(), "USER");
 
         // ---- listed accounts, distinguishable through every filter ----

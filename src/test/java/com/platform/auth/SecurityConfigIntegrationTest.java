@@ -451,7 +451,7 @@ class SecurityConfigIntegrationTest {
                 .isEqualTo(OPS_ENDPOINT);
         assertThat(problem.get("detail").asText())
                 .as("the 403 detail must stay generic")
-                .isEqualTo("The caller is not permitted to perform this action.");
+                .isEqualTo("The caller does not have permission to perform this operation.");
         assertNoSessionCookieIssued(response, "GET " + OPS_ENDPOINT + " with a USER-role token");
     }
 
@@ -497,7 +497,7 @@ class SecurityConfigIntegrationTest {
                 .isEqualTo(grantEndpoint);
         assertThat(problem.get("detail").asText())
                 .as("the 403 detail must stay generic and non-empty")
-                .isEqualTo("The caller is not permitted to perform this action.");
+                .isEqualTo("The caller does not have permission to perform this operation.");
 
         // ---- the denial must not hint at the required permission ----
         assertThat(response.getBody())
