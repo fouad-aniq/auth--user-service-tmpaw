@@ -4,7 +4,8 @@
 #   auth-service : Spring Boot application (port 8081)
 #   postgres     : PostgreSQL 15 — system of record for auth_schema (Flyway)
 #   redis        : Redis 7 — revocation store (jwt:blacklist:*, session:revoked:*,
-#                  refresh:state:*) and health/readiness dependency
+#                  refresh:state:*) plus the per-IP/per-email fixed-window
+#                  rate-limit counters guarding the password-reset endpoints
 #   vault        : HashiCorp Vault (dev mode) — signing key + internal service
 #                  key, activated through the "vault" profile
 #   vault-seed   : one-shot seeder for the Vault dev server (same profile)
@@ -39,7 +40,9 @@ services:
       # Redis revocation store. Host/port bind spring.data.redis.*; the
       # bounded connect/read timeouts keep revocation-sensitive paths
       # (refresh/logout) failing closed quickly when Redis is unreachable
-      # instead of hanging on a dead connection.
+      # instead of hanging on a dead connection. The same Redis instance
+      # backs the per-IP/per-email rate-limit counters guarding the two
+      # public password-reset endpoints.
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       SPRING_DATA_REDIS_HOST: redis
@@ -61,6 +64,17 @@ services:
       # Vault-resolved secret; X-API-Version must be in the supported set.
       AUTH_INTERNAL_KEY_VAULT_PATH: ${AUTH_INTERNAL_KEY_VAULT_PATH:-secret/data/auth/internal-key}
       AUTH_INTERNAL_SUPPORTED_VERSIONS: ${AUTH_INTERNAL_SUPPORTED_VERSIONS:-v1}
+      # Password reset (auth.password-reset.*). The token TTL and byte length
+      # drive the single-use reset-token issuance; the dev-log-sink toggle
+      # guards the stubbed notification channel and MUST remain false in
+      # production so the plaintext reset link never reaches any log sink;
+      # the per-IP/per-email limits guard the two public reset endpoints
+      # against abuse and email-bombing.
+      AUTH_PASSWORD_RESET_TOKEN_TTL: ${AUTH_PASSWORD_RESET_TOKEN_TTL:-PT30M}
+      AUTH_PASSWORD_RESET_TOKEN_BYTE_LENGTH: ${AUTH_PASSWORD_RESET_TOKEN_BYTE_LENGTH:-32}
+      AUTH_PASSWORD_RESET_DEV_LOG_SINK_ENABLED: ${AUTH_PASSWORD_RESET_DEV_LOG_SINK_ENABLED:-false}
+      AUTH_PASSWORD_RESET_PER_IP_REQUESTS_PER_MINUTE: ${AUTH_PASSWORD_RESET_PER_IP_REQUESTS_PER_MINUTE:-5}
+      AUTH_PASSWORD_RESET_PER_EMAIL_REQUESTS_PER_MINUTE: ${AUTH_PASSWORD_RESET_PER_EMAIL_REQUESTS_PER_MINUTE:-5}
       JAVA_OPTS: ${JAVA_OPTS:--XX:MaxRAMPercentage=75.0}
     ports:
       - "${AUTH_SERVICE_HTTP_PORT:-8081}:8081"
@@ -106,9 +120,10 @@ services:
 
   # -------------------------------------------------------------------------
   # Redis 7 — revocation store backing jwt:blacklist:*, session:revoked:*,
-  # and refresh:state:* keys with native TTLs. AOF persistence keeps the
-  # blacklist/session markers across restarts; the healthcheck feeds the
-  # actuator readiness probe.
+  # and refresh:state:* keys with native TTLs, plus the per-IP/per-email
+  # fixed-window rate-limit counters guarding the two password-reset
+  # endpoints. AOF persistence keeps the blacklist/session markers across
+  # restarts; the healthcheck feeds the actuator readiness probe.
   # -------------------------------------------------------------------------
   redis:
     image: redis:7-alpine

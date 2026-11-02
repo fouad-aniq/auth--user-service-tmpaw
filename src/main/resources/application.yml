@@ -100,3 +100,9 @@ auth:
   internal:
     internal-key-vault-path: ${AUTH_INTERNAL_KEY_VAULT_PATH:secret/data/auth/internal-key}
     supported-api-versions: ${AUTH_INTERNAL_SUPPORTED_VERSIONS:v1}
+  password-reset:
+    token-ttl: ${AUTH_PASSWORD_RESET_TOKEN_TTL:PT30M}
+    token-byte-length: ${AUTH_PASSWORD_RESET_TOKEN_BYTE_LENGTH:32}
+    dev-log-sink-enabled: ${AUTH_PASSWORD_RESET_DEV_LOG_SINK_ENABLED:false}
+    per-ip-requests-per-minute: ${AUTH_PASSWORD_RESET_PER_IP_REQUESTS_PER_MINUTE:5}
+    per-email-requests-per-minute: ${AUTH_PASSWORD_RESET_PER_EMAIL_REQUESTS_PER_MINUTE:5}

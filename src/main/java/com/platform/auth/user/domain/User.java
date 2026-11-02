@@ -28,6 +28,8 @@ public class User {
     private Instant lockedUntil;
     private final Instant createdAt;
     private Instant lastLoginAt;
+    private String changedBy;
+    private Instant changedAt;
     private long version;
 
     private User(UserId id,
@@ -40,6 +42,8 @@ public class User {
                  Instant lockedUntil,
                  Instant createdAt,
                  Instant lastLoginAt,
+                 String changedBy,
+                 Instant changedAt,
                  long version) {
         this.id = Objects.requireNonNull(id, "id must not be null");
         this.email = Objects.requireNonNull(email, "email must not be null");
@@ -53,6 +57,8 @@ public class User {
         this.lockedUntil = lockedUntil;
         this.createdAt = Objects.requireNonNull(createdAt, "createdAt must not be null");
         this.lastLoginAt = lastLoginAt;
+        this.changedBy = changedBy;
+        this.changedAt = changedAt;
         this.version = version;
     }
 
@@ -76,6 +82,8 @@ public class User {
                 null,
                 registeredAt,
                 null,
+                null,
+                null,
                 0L);
     }
 
@@ -94,9 +102,12 @@ public class User {
                                     Instant lockedUntil,
                                     Instant createdAt,
                                     Instant lastLoginAt,
+                                    String changedBy,
+                                    Instant changedAt,
                                     long version) {
         return new User(id, email, displayName, status, tier, roles,
-                failedLoginAttempts, lockedUntil, createdAt, lastLoginAt, version);
+                failedLoginAttempts, lockedUntil, createdAt, lastLoginAt,
+                changedBy, changedAt, version);
     }
 
     public void verifyEmail() {
@@ -152,6 +163,39 @@ public class User {
         transitionTo(AccountStatus.ACTIVE);
         this.failedLoginAttempts = 0;
         this.lockedUntil = null;
+    }
+
+    /**
+     * Resets the failed-attempt counter to zero, clears {@code lockedUntil},
+     * and returns a {@link AccountStatus#LOCKED} account to
+     * {@link AccountStatus#ACTIVE}. Invoked after a successful password reset
+     * so the user can log in with the new password immediately.
+     */
+    public void clearLockoutState() {
+        this.failedLoginAttempts = 0;
+        this.lockedUntil = null;
+        if (status == AccountStatus.LOCKED) {
+            transitionTo(AccountStatus.ACTIVE);
+        }
+    }
+
+    /**
+     * Applies a status transition only when {@link AccountStatus#canTransitionTo}
+     * holds; illegal jumps throw {@link IllegalStateException} which the
+     * application layer maps to the stable INVALID_STATUS_TRANSITION code.
+     * Records {@code changedBy} and {@code changedAt} for the audit trail.
+     * Terminal states stay terminal.
+     */
+    public void changeStatus(AccountStatus next, String changedBy, Instant at) {
+        Objects.requireNonNull(next, "next status must not be null");
+        Objects.requireNonNull(at, "at must not be null");
+        if (!status.canTransitionTo(next)) {
+            throw new IllegalStateException(
+                    "Invalid account status transition: " + status + " -> " + next);
+        }
+        this.status = next;
+        this.changedBy = changedBy;
+        this.changedAt = at;
     }
 
     public void changeTier(UserTier newTier) {
@@ -261,6 +305,14 @@ public class User {
 
     public Instant lastLoginAt() {
         return lastLoginAt;
+    }
+
+    public String changedBy() {
+        return changedBy;
+    }
+
+    public Instant changedAt() {
+        return changedAt;
     }
 
     public long version() {

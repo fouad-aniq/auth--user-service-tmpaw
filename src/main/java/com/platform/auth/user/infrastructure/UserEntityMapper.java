@@ -30,6 +30,8 @@ public interface UserEntityMapper {
     @Mapping(target = "lockedUntil", expression = "java(user.lockedUntil())")
     @Mapping(target = "createdAt", expression = "java(user.createdAt())")
     @Mapping(target = "lastLoginAt", expression = "java(user.lastLoginAt())")
+    @Mapping(target = "changedBy", expression = "java(user.changedBy())")
+    @Mapping(target = "changedAt", expression = "java(user.changedAt())")
     @Mapping(target = "version", expression = "java(user.version())")
     UserJpaEntity toEntity(User user);
 
@@ -48,6 +50,8 @@ public interface UserEntityMapper {
                 entity.getLockedUntil(),
                 entity.getCreatedAt(),
                 entity.getLastLoginAt(),
+                entity.getChangedBy(),
+                entity.getChangedAt(),
                 entity.getVersion());
     }
 }

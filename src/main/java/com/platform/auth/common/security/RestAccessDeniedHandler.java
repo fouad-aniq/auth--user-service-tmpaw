@@ -13,14 +13,17 @@ import org.springframework.security.web.access.AccessDeniedHandler;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
+import java.util.Objects;
 
 /**
  * Emits a 403 RFC 7807 {@code application/problem+json} response with the
- * stable {@code INSUFFICIENT_PERMISSION} code for authenticated callers lacking
- * the required authority, including {@code @PreAuthorize} method-security
- * denials. The detail text never hints at the required permission, role, or
- * that {@code roles:assign} exists. Increments the denied-missing-permission
- * metric counter.
+ * stable {@code INSUFFICIENT_PERMISSION} code for authenticated callers
+ * lacking the required authority, including {@code @PreAuthorize}
+ * method-security denials.
+ *
+ * <p>The detail text never hints at the required permission, the role, or that
+ * the permission exists; 401 vs 403 stays predictable and machine-readable.
+ * The denied-missing-permission counter is metric-only.</p>
  */
 @Component
 public class RestAccessDeniedHandler implements AccessDeniedHandler {
@@ -29,8 +32,8 @@ public class RestAccessDeniedHandler implements AccessDeniedHandler {
     private final AuthMetrics authMetrics;
 
     public RestAccessDeniedHandler(ObjectMapper objectMapper, AuthMetrics authMetrics) {
-        this.objectMapper = objectMapper;
-        this.authMetrics = authMetrics;
+        this.objectMapper = Objects.requireNonNull(objectMapper, "objectMapper must not be null");
+        this.authMetrics = Objects.requireNonNull(authMetrics, "authMetrics must not be null");
     }
 
     @Override
@@ -38,7 +41,7 @@ public class RestAccessDeniedHandler implements AccessDeniedHandler {
                        AccessDeniedException accessDeniedException) throws IOException {
         authMetrics.recordAuthorizationDeniedMissingPermission();
         ApiProblem problem = ApiProblem.of(ErrorCode.INSUFFICIENT_PERMISSION,
-                "The caller is not permitted to perform this action.",
+                "The caller does not have permission to perform this operation.",
                 request.getRequestURI());
         response.setStatus(HttpStatus.FORBIDDEN.value());
         response.setContentType(MediaType.APPLICATION_PROBLEM_JSON_VALUE);

@@ -3,6 +3,7 @@ package com.platform.auth.common.error;
 import com.platform.auth.authentication.application.AccountLockedException;
 import com.platform.auth.authentication.application.InvalidCredentialsException;
 import com.platform.auth.authentication.application.InvalidRefreshTokenException;
+import com.platform.auth.authentication.application.InvalidResetTokenException;
 import com.platform.auth.common.security.RevocationStoreUnavailableException;
 import com.platform.auth.common.security.TokenValidationException;
 import com.platform.auth.credential.domain.WeakPasswordException;
@@ -12,7 +13,10 @@ import com.platform.auth.role.application.SelfAssignmentForbiddenException;
 import com.platform.auth.role.application.TargetUserNotFoundException;
 import com.platform.auth.role.application.UnknownRoleException;
 import com.platform.auth.role.application.UserRoleNonRevocableException;
+import com.platform.auth.user.application.ConcurrentUserModificationException;
 import com.platform.auth.user.application.EmailAlreadyRegisteredException;
+import com.platform.auth.user.application.InvalidStatusTransitionException;
+import com.platform.auth.user.application.UserNotFoundException;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -36,13 +40,13 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
  * The only observable difference is ACCOUNT_LOCKED (423), which is returned only after a
  * correct password was supplied — proving the caller already knows the credential.</p>
  *
- * <p>Every refresh failure (unknown, expired, already-used, revoked, replayed, non-owned,
- * or account no longer allowed to authenticate) maps to a byte-identical 401
- * INVALID_REFRESH_TOKEN problem; the handler never discloses which condition applied.</p>
+ * <p>Every refresh failure maps to a byte-identical 401 INVALID_REFRESH_TOKEN problem.
+ * Every reset-confirm failure (unknown / expired / consumed / ineligible account) maps
+ * to a byte-identical 400 INVALID_RESET_TOKEN problem; the handler never discloses which
+ * condition applied.</p>
  *
- * <p>Role-admin failures map to their stable codes: SELF_ASSIGNMENT_FORBIDDEN (403),
- * USER_ROLE_NON_REVOCABLE (400), UNKNOWN_ROLE (400), USER_NOT_FOUND (404), and
- * CONCURRENT_MODIFICATION (409). The 403 detail never hints at the required permission.</p>
+ * <p>Admin lifecycle failures map to their stable codes: INVALID_STATUS_TRANSITION (409),
+ * CONCURRENT_MODIFICATION (409), and USER_NOT_FOUND (404).</p>
  */
 @RestControllerAdvice
 public class GlobalExceptionHandler {
@@ -133,10 +137,6 @@ public class GlobalExceptionHandler {
                 .body(problem);
     }
 
-    /**
-     * Maps every refresh failure to a byte-identical 401 INVALID_REFRESH_TOKEN
-     * problem; never discloses which condition applied.
-     */
     @ExceptionHandler(InvalidRefreshTokenException.class)
     public ResponseEntity<ApiProblem> onInvalidRefreshToken(InvalidRefreshTokenException ex,
                                                             HttpServletRequest request) {
@@ -151,10 +151,23 @@ public class GlobalExceptionHandler {
     }
 
     /**
-     * Fail-closed problem when Redis is unreachable on a revocation-sensitive
-     * write path (refresh/logout). The degradation metric is already recorded by
-     * the adapter and no token material is exposed.
+     * Maps every reset-confirm failure (unknown / expired / consumed / ineligible
+     * account) to a byte-identical 400 INVALID_RESET_TOKEN problem; never
+     * discloses which condition applied (non-enumeration).
      */
+    @ExceptionHandler(InvalidResetTokenException.class)
+    public ResponseEntity<ApiProblem> onInvalidResetToken(InvalidResetTokenException ex,
+                                                          HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        ApiProblem problem = ApiProblem.of(
+                ErrorCode.INVALID_RESET_TOKEN,
+                "The reset token is not valid.",
+                instance);
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
     @ExceptionHandler(RevocationStoreUnavailableException.class)
     public ResponseEntity<ApiProblem> onRevocationStoreUnavailable(RevocationStoreUnavailableException ex,
                                                                    HttpServletRequest request) {
@@ -237,6 +250,49 @@ public class GlobalExceptionHandler {
                 .body(problem);
     }
 
+    /**
+     * Maps illegal account-status jumps to a 409 INVALID_STATUS_TRANSITION problem.
+     */
+    @ExceptionHandler(InvalidStatusTransitionException.class)
+    public ResponseEntity<ApiProblem> onInvalidStatusTransition(InvalidStatusTransitionException ex,
+                                                                HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        ApiProblem problem = ApiProblem.of(ErrorCode.INVALID_STATUS_TRANSITION,
+                "The requested account status transition is not permitted.", instance);
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    /**
+     * Maps optimistic-lock conflicts on the user aggregate to a 409
+     * CONCURRENT_MODIFICATION problem; the caller may retry.
+     */
+    @ExceptionHandler(ConcurrentUserModificationException.class)
+    public ResponseEntity<ApiProblem> onConcurrentUserModification(ConcurrentUserModificationException ex,
+                                                                   HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        ApiProblem problem = ApiProblem.of(ErrorCode.CONCURRENT_MODIFICATION,
+                "The user was modified concurrently. Please retry the operation.", instance);
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    /**
+     * Maps unknown admin list/inspect/status targets to a 404 USER_NOT_FOUND problem.
+     */
+    @ExceptionHandler(UserNotFoundException.class)
+    public ResponseEntity<ApiProblem> onUserNotFound(UserNotFoundException ex,
+                                                     HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        ApiProblem problem = ApiProblem.of(ErrorCode.USER_NOT_FOUND,
+                "The target user does not exist.", instance);
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
     @ExceptionHandler(ResourceNotOwnedException.class)
     public ResponseEntity<ApiProblem> onResourceNotOwned(ResourceNotOwnedException ex,
                                                          HttpServletRequest request) {
@@ -249,16 +305,6 @@ public class GlobalExceptionHandler {
                 .body(problem);
     }
 
-    /**
-     * Spring Security's {@link AccessDeniedException} — thrown by
-     * {@code @PreAuthorize} method-security denials — must propagate to the
-     * security chain's {@code RestAccessDeniedHandler}, which renders the 403
-     * problem response with the stable {@code INSUFFICIENT_PERMISSION} code,
-     * never hints at the required permission, and counts the
-     * denied-missing-permission outcome. The catch-all handler below would
-     * otherwise swallow it into a misleading 500, so it is rethrown for the
-     * security filter chain to handle.
-     */
     @ExceptionHandler(AccessDeniedException.class)
     public ResponseEntity<ApiProblem> onAccessDenied(AccessDeniedException ex)
             throws AccessDeniedException {

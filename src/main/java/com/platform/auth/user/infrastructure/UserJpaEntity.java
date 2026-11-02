@@ -25,7 +25,8 @@ import java.util.UUID;
  *
  * <p>Kept separate from the {@code User} aggregate so the domain stays
  * framework-free. The optimistic-lock {@code version} column is managed by
- * Hibernate.</p>
+ * Hibernate. The {@code changedBy} and {@code changedAt} columns record the
+ * acting principal and timestamp of the last status change for audit.</p>
  */
 @Entity
 @Table(name = "users", schema = "auth_schema")
@@ -68,6 +69,12 @@ public class UserJpaEntity {
     @Column(name = "last_login_at")
     private Instant lastLoginAt;
 
+    @Column(name = "changed_by")
+    private String changedBy;
+
+    @Column(name = "changed_at")
+    private Instant changedAt;
+
     @Version
     @Column(name = "version", nullable = false)
     private long version;
@@ -85,6 +92,8 @@ public class UserJpaEntity {
                          Instant lockedUntil,
                          Instant createdAt,
                          Instant lastLoginAt,
+                         String changedBy,
+                         Instant changedAt,
                          long version) {
         this.id = id;
         this.email = email;
@@ -96,6 +105,8 @@ public class UserJpaEntity {
         this.lockedUntil = lockedUntil;
         this.createdAt = createdAt;
         this.lastLoginAt = lastLoginAt;
+        this.changedBy = changedBy;
+        this.changedAt = changedAt;
         this.version = version;
     }
 
@@ -137,6 +148,14 @@ public class UserJpaEntity {
 
     public Instant getLastLoginAt() {
         return lastLoginAt;
+    }
+
+    public String getChangedBy() {
+        return changedBy;
+    }
+
+    public Instant getChangedAt() {
+        return changedAt;
     }
 
     public long getVersion() {

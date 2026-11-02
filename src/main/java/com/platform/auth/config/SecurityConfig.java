@@ -7,6 +7,7 @@ import com.platform.auth.common.security.PermissionResolver;
 import com.platform.auth.common.security.RestAccessDeniedHandler;
 import com.platform.auth.common.security.RestAuthenticationEntryPoint;
 import com.platform.auth.common.web.ApiVersionFilter;
+import com.platform.auth.common.web.PasswordResetRateLimitFilter;
 import com.platform.auth.observability.AuthMetrics;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
@@ -31,23 +32,22 @@ import java.util.List;
  *
  * <p>Deny-by-default posture: only the public authentication surface is
  * reachable without authentication — POST /api/auth/register, POST
- * /api/auth/login, GET /.well-known/jwks.json, and the actuator health probes.
- * Every other endpoint requires explicit authentication. No server-side session
- * is ever created.</p>
+ * /api/auth/login, GET /.well-known/jwks.json, the actuator health probes, and
+ * the two public password-reset paths. Every other endpoint requires explicit
+ * authentication. No server-side session is ever created.</p>
  *
  * <p>Method security is enabled so {@code @PreAuthorize('hasAuthority(...)')}
  * enforces fine-grained permissions before business logic on the identity
- * endpoints ({@code profile:read}) and the role-admin endpoints
- * ({@code roles:assign}). The JWT filter resolves the caller's current roles and
- * effective permissions from the database and maps them into Spring Security
- * authorities so these checks evaluate against fresh account state.</p>
+ * endpoints ({@code profile:read}), the role-admin endpoints
+ * ({@code roles:assign}), and the admin account-lifecycle endpoints
+ * ({@code users:read} / {@code users:manage}). The JWT filter resolves the
+ * caller's current roles and effective permissions from the database and maps
+ * them into Spring Security authorities so these checks evaluate against fresh
+ * account state.</p>
  *
- * <p>The internal service-identity filter is registered before the JWT filter
- * and before the API-version filter on {@code /internal/*} so unauthenticated
- * internal callers are rejected before any version or token parsing; both
- * internal filters run only inside the security chain. The JWT filter is
- * registered before {@link UsernamePasswordAuthenticationFilter} so it applies
- * to all protected {@code /api/auth/*} endpoints.</p>
+ * <p>The per-IP/per-email rate-limit filter is registered ahead of the two
+ * reset endpoints so abuse and email-bombing are rejected before any business
+ * logic runs.</p>
  */
 @Configuration
 @EnableWebSecurity
@@ -57,15 +57,11 @@ public class SecurityConfig {
     private static final String REGISTRATION_ENDPOINT = "/api/auth/register";
     private static final String LOGIN_ENDPOINT = "/api/auth/login";
     private static final String JWKS_ENDPOINT = "/.well-known/jwks.json";
+    private static final String PASSWORD_RESET_REQUEST_ENDPOINT = "/api/v1/auth/password-reset/request";
+    private static final String PASSWORD_RESET_CONFIRM_ENDPOINT = "/api/v1/auth/password-reset/confirm";
     private static final String ACTUATOR_HEALTH_ENDPOINTS = "/actuator/health/**";
     private static final String ACTUATOR_ENDPOINTS = "/actuator/**";
     private static final String INTERNAL_PATH_PATTERN = "/internal/**";
-    /**
-     * The JWT filter maps each resolved role into a {@code ROLE_}-prefixed
-     * authority ({@code ROLE_ADMIN}), so the actuator ops surface must use
-     * {@code hasRole} (which applies the same prefix) rather than a bare
-     * {@code hasAuthority("ADMIN")} that would never match.
-     */
     private static final String ADMIN_ROLE = "ADMIN";
 
     private final List<String> corsAllowedOrigins;
@@ -75,6 +71,7 @@ public class SecurityConfig {
     private final RestAccessDeniedHandler restAccessDeniedHandler;
     private final InternalServiceIdentityFilter internalServiceIdentityFilter;
     private final ApiVersionFilter apiVersionFilter;
+    private final PasswordResetRateLimitFilter passwordResetRateLimitFilter;
     private final PermissionResolver permissionResolver;
 
     public SecurityConfig(
@@ -86,6 +83,7 @@ public class SecurityConfig {
             RestAccessDeniedHandler restAccessDeniedHandler,
             InternalServiceIdentityFilter internalServiceIdentityFilter,
             ApiVersionFilter apiVersionFilter,
+            PasswordResetRateLimitFilter passwordResetRateLimitFilter,
             PermissionResolver permissionResolver) {
         this.corsAllowedOrigins = List.copyOf(corsAllowedOrigins);
         this.jwtVerifier = jwtVerifier;
@@ -94,22 +92,10 @@ public class SecurityConfig {
         this.restAccessDeniedHandler = restAccessDeniedHandler;
         this.internalServiceIdentityFilter = internalServiceIdentityFilter;
         this.apiVersionFilter = apiVersionFilter;
+        this.passwordResetRateLimitFilter = passwordResetRateLimitFilter;
         this.permissionResolver = permissionResolver;
     }
 
-    /**
-     * Stateless filter chain: CSRF disabled (no cookie-based auth), no server-side
-     * session, no form login and no HTTP basic. Only the public authentication
-     * surface and the actuator health probes are public; the actuator ops surface
-     * additionally requires the ADMIN role (the {@code ROLE_ADMIN} authority
-     * derived from the database-resolved roles) so
-     * authenticated-but-underprivileged callers receive the consistent 403
-     * problem response; everything else is denied by default so
-     * unauthenticated requests to non-public endpoints are rejected. The new
-     * identity and role-admin endpoints require authentication; the role-admin
-     * endpoints additionally require the {@code roles:assign} authority enforced
-     * via {@code @PreAuthorize}.
-     */
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
         JwtAuthenticationFilter jwtAuthenticationFilter =
@@ -129,6 +115,8 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, REGISTRATION_ENDPOINT).permitAll()
                         .requestMatchers(HttpMethod.POST, LOGIN_ENDPOINT).permitAll()
                         .requestMatchers(HttpMethod.GET, JWKS_ENDPOINT).permitAll()
+                        .requestMatchers(HttpMethod.POST, PASSWORD_RESET_REQUEST_ENDPOINT).permitAll()
+                        .requestMatchers(HttpMethod.POST, PASSWORD_RESET_CONFIRM_ENDPOINT).permitAll()
                         .requestMatchers(ACTUATOR_HEALTH_ENDPOINTS).permitAll()
                         .requestMatchers(ACTUATOR_ENDPOINTS).hasRole(ADMIN_ROLE)
                         .requestMatchers(INTERNAL_PATH_PATTERN).authenticated()
@@ -139,15 +127,6 @@ public class SecurityConfig {
         return http.build();
     }
 
-    /**
-     * The internal service-identity filter must only run inside the Spring
-     * Security chain — ordered before the API-version filter and the JWT
-     * filter — so a caller without a valid service credential is rejected
-     * with 401 before any version or token processing. Disabling the plain
-     * servlet registration (Spring Boot auto-registers every {@code Filter}
-     * bean) prevents the filter from also running outside the chain, where
-     * its ordering and security-context handling are uncontrolled.
-     */
     @Bean
     public FilterRegistrationBean<InternalServiceIdentityFilter> internalServiceIdentityFilterRegistration(
             InternalServiceIdentityFilter internalServiceIdentityFilter) {
@@ -157,12 +136,6 @@ public class SecurityConfig {
         return registration;
     }
 
-    /**
-     * The API-version filter only runs inside the Spring Security chain —
-     * after the internal service-identity filter — so X-API-Version
-     * rejections apply to already-trusted internal callers, never before the
-     * service-credential check.
-     */
     @Bean
     public FilterRegistrationBean<ApiVersionFilter> apiVersionFilterRegistration(ApiVersionFilter apiVersionFilter) {
         FilterRegistrationBean<ApiVersionFilter> registration = new FilterRegistrationBean<>(apiVersionFilter);
@@ -171,10 +144,20 @@ public class SecurityConfig {
     }
 
     /**
-     * CORS configuration allowing the Web UI origins that host the registration
-     * form and login calls. Origins are externalized through
-     * auth.cors.allowed-origins.
+     * Registers the per-IP/per-email rate-limit filter ahead of the two reset
+     * endpoints so abuse and email-bombing are rejected before any business
+     * logic. The filter itself scopes to the two reset paths.
      */
+    @Bean
+    public FilterRegistrationBean<PasswordResetRateLimitFilter> passwordResetRateLimitFilterRegistration(
+            PasswordResetRateLimitFilter passwordResetRateLimitFilter) {
+        FilterRegistrationBean<PasswordResetRateLimitFilter> registration =
+                new FilterRegistrationBean<>(passwordResetRateLimitFilter);
+        registration.addUrlPatterns(PASSWORD_RESET_REQUEST_ENDPOINT, PASSWORD_RESET_CONFIRM_ENDPOINT);
+        registration.setOrder(1);
+        return registration;
+    }
+
     @Bean
     public CorsConfigurationSource corsConfigurationSource() {
         CorsConfiguration configuration = new CorsConfiguration();

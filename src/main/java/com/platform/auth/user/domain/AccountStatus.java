@@ -45,6 +45,22 @@ public enum AccountStatus {
         return allowedTransitions().contains(next);
     }
 
+    /**
+     * @return {@code true} for {@link #SUSPENDED}, {@link #PENDING_DELETION}, and
+     *         {@link #DELETED}; transitions into a blocking state revoke all
+     *         sessions.
+     */
+    public boolean isBlocking() {
+        return this == SUSPENDED || this == PENDING_DELETION || this == DELETED;
+    }
+
+    /**
+     * @return {@code true} only for {@link #DELETED}; terminal states stay terminal.
+     */
+    public boolean isTerminal() {
+        return this == DELETED;
+    }
+
     private Set<AccountStatus> allowedTransitions() {
         return switch (this) {
             case PENDING_VERIFICATION -> EnumSet.of(ACTIVE);

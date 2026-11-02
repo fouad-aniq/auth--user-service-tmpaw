@@ -7,8 +7,9 @@ import org.springframework.stereotype.Component;
 /**
  * Authentication, token-issuance, JWKS, JWT-validation, internal-caller,
  * refresh/logout, revocation-rejection, Redis-degradation, authorization-outcome,
- * and role-change metrics. Counters are created once at construction and cached
- * by the meter registry, so recording is cheap on the request path.
+ * role-change, password-reset, and admin lifecycle metrics. Counters are created
+ * once at construction and cached by the meter registry, so recording is cheap
+ * on the request path.
  */
 @Component
 public class AuthMetrics {
@@ -48,6 +49,13 @@ public class AuthMetrics {
     private final Counter authorizationDeniedOwnershipCounter;
     private final Counter roleGrantedCounter;
     private final Counter roleRevokedCounter;
+    private final Counter resetRequestedCounter;
+    private final Counter resetTokenRejectedCounter;
+    private final Counter resetConfirmedCounter;
+    private final Counter resetSessionRevocationCounter;
+    private final Counter adminReadCounter;
+    private final Counter adminStatusChangeCounter;
+    private final Counter statusTransitionRejectedCounter;
 
     public AuthMetrics(MeterRegistry meterRegistry) {
         this.meterRegistry = meterRegistry;
@@ -89,6 +97,27 @@ public class AuthMetrics {
         this.authorizationDeniedOwnershipCounter = authorizationOutcome("denied_ownership");
         this.roleGrantedCounter = roleChange("granted");
         this.roleRevokedCounter = roleChange("revoked");
+        this.resetRequestedCounter = Counter.builder("auth.password.reset.requested")
+                .description("Password-reset requests; never distinguishes registered from unregistered emails")
+                .register(meterRegistry);
+        this.resetTokenRejectedCounter = Counter.builder("auth.password.reset.token.rejected")
+                .description("Rejected reset tokens (unknown / expired / consumed are indistinguishable in the response)")
+                .register(meterRegistry);
+        this.resetConfirmedCounter = Counter.builder("auth.password.reset.confirmed")
+                .description("Successful password reset confirmations")
+                .register(meterRegistry);
+        this.resetSessionRevocationCounter = Counter.builder("auth.password.reset.session.revocation")
+                .description("Session revocations triggered by a password reset")
+                .register(meterRegistry);
+        this.adminReadCounter = Counter.builder("auth.admin.reads")
+                .description("Admin list/inspect reads")
+                .register(meterRegistry);
+        this.adminStatusChangeCounter = Counter.builder("auth.admin.status.changes")
+                .description("Successful admin status changes")
+                .register(meterRegistry);
+        this.statusTransitionRejectedCounter = Counter.builder("auth.admin.status.transition.rejected")
+                .description("Rejected status transitions")
+                .register(meterRegistry);
     }
 
     public void recordLoginSuccess() {
@@ -189,6 +218,34 @@ public class AuthMetrics {
 
     public void recordRoleRevoked() {
         roleRevokedCounter.increment();
+    }
+
+    public void recordResetRequested() {
+        resetRequestedCounter.increment();
+    }
+
+    public void recordResetTokenRejected() {
+        resetTokenRejectedCounter.increment();
+    }
+
+    public void recordResetConfirmed() {
+        resetConfirmedCounter.increment();
+    }
+
+    public void recordResetSessionRevocation() {
+        resetSessionRevocationCounter.increment();
+    }
+
+    public void recordAdminRead() {
+        adminReadCounter.increment();
+    }
+
+    public void recordAdminStatusChange() {
+        adminStatusChangeCounter.increment();
+    }
+
+    public void recordStatusTransitionRejected() {
+        statusTransitionRejectedCounter.increment();
     }
 
     private Counter loginOutcome(String outcome) {

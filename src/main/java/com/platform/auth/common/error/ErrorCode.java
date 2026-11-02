@@ -25,7 +25,10 @@ public enum ErrorCode {
     USER_NOT_FOUND("USER_NOT_FOUND", 404, "Not Found"),
     INVALID_INTERNAL_CREDENTIAL("INVALID_INTERNAL_CREDENTIAL", 401, "Authentication failed"),
     UNSUPPORTED_API_VERSION("UNSUPPORTED_API_VERSION", 400, "Unsupported API Version"),
-    REVOCATION_STORE_UNAVAILABLE("REVOCATION_STORE_UNAVAILABLE", 503, "Service Unavailable");
+    REVOCATION_STORE_UNAVAILABLE("REVOCATION_STORE_UNAVAILABLE", 503, "Service Unavailable"),
+    INVALID_RESET_TOKEN("INVALID_RESET_TOKEN", 400, "Validation Error"),
+    INVALID_STATUS_TRANSITION("INVALID_STATUS_TRANSITION", 409, "Conflict"),
+    RATE_LIMITED("RATE_LIMITED", 429, "Too Many Requests");
 
     private final String code;
     private final int httpStatus;

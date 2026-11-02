@@ -22,4 +22,12 @@ public interface UserRepository {
      *         concurrent modification is detected
      */
     User save(User user);
+
+    /**
+     * Paginated, sortable, filterable account listing for the admin surface.
+     *
+     * @param query the search query (whitelisted sort, capped pagination)
+     * @return the paginated result
+     */
+    UserSearchResult search(UserSearchQuery query);
 }
