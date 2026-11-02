@@ -13,6 +13,7 @@ import com.platform.auth.token.domain.AccessToken;
 import com.platform.auth.token.domain.TokenClaims;
 import com.platform.auth.token.domain.TokenId;
 import com.platform.auth.token.domain.TokenSigner;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -27,6 +28,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.containers.GenericContainer;
@@ -34,6 +36,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -62,16 +65,29 @@ import static org.assertj.core.api.Assertions.within;
  *   <li>every other path stays deny-by-default and answers 401 or 403
  *       (for GET and for POST);</li>
  *   <li>a request with a valid, unexpired RS256 token whose kid is published
- *       in the JWKS is accepted, the security context is populated with the
- *       caller's identity (sub, roles, tier), and the request is authorized
- *       with the authorities derived from the verified roles claim;</li>
+ *       in the JWKS is accepted — the token's subject must be a resolvable
+ *       account, because the JWT filter resolves the caller's CURRENT roles
+ *       and effective permissions from the database (the token claims are
+ *       only a snapshot; a token for a deleted account is rejected) — the
+ *       security context is populated with the caller's identity (sub, roles,
+ *       tier), and the request is authorized with the authorities derived
+ *       from the database-resolved roles;</li>
  *   <li>expired or tampered-signature tokens are rejected with a consistent
  *       401 RFC 7807 problem response carrying the stable TOKEN_EXPIRED /
  *       INVALID_TOKEN codes and generic detail text that never discloses the
  *       failure reason;</li>
  *   <li>an authenticated caller whose roles do not grant the authority
  *       required by a protected endpoint is rejected with a 403 RFC 7807
- *       problem response carrying the stable FORBIDDEN code;</li>
+ *       problem response carrying the stable INSUFFICIENT_PERMISSION code,
+ *       and a caller lacking the {@code roles:assign} permission on the
+ *       role-admin endpoints receives the same generic 403 whose body never
+ *       hints at the required permission while the denied-missing-permission
+ *       metric counter is incremented;</li>
+ *   <li>the new identity and role-admin endpoints — GET /api/v1/auth/me,
+ *       GET /api/v1/auth/permissions, POST /api/v1/users/{userId}/roles and
+ *       DELETE /api/v1/users/{userId}/roles/{role} — sit behind the
+ *       deny-by-default chain and answer 401 without a token, while the
+ *       public register/login/JWKS surface stays open;</li>
  *   <li>the three session-management endpoints — POST /api/auth/refresh,
  *       POST /api/auth/logout and POST /api/auth/logout-all — require a
  *       valid access token (deny-by-default) and answer 401 with the
@@ -104,6 +120,12 @@ class SecurityConfigIntegrationTest {
     private static final String JWKS_ENDPOINT = "/.well-known/jwks.json";
     private static final String OPS_ENDPOINT = "/actuator/prometheus";
     private static final String INTERNAL_VALIDATE_ENDPOINT = "/internal/auth/validate";
+    private static final String ME_ENDPOINT = "/api/v1/auth/me";
+    private static final String PERMISSIONS_ENDPOINT = "/api/v1/auth/permissions";
+
+    /** Authorization-outcome counter meter exposed by {@code AuthMetrics}. */
+    private static final String AUTHORIZATION_OUTCOMES_METER = "auth.authorization.outcomes";
+    private static final String OUTCOME_TAG = "outcome";
 
     /**
      * Redis key prefix of the access-token blacklist written by logout and
@@ -167,6 +189,19 @@ class SecurityConfigIntegrationTest {
 
     @Autowired
     private ObjectMapper objectMapper;
+
+    /**
+     * Seeds the resolvable accounts the security chain now requires: the JWT
+     * filter resolves the caller's current roles and effective permissions
+     * from the database, so a bearer token whose subject does not exist as an
+     * account is rejected with 401 (fail closed) instead of being accepted.
+     */
+    @Autowired
+    private JdbcTemplate jdbcTemplate;
+
+    /** Reads the authorization-outcome counters recorded by the chain. */
+    @Autowired
+    private MeterRegistry meterRegistry;
 
     /**
      * Direct access to the same Redis instance the application's revocation
@@ -289,7 +324,10 @@ class SecurityConfigIntegrationTest {
     @Test
     void When_Request_Has_Valid_Bearer_Token_Then_Security_Context_Is_Populated_And_Request_Succeeds()
             throws Exception {
-        String userId = UUID.randomUUID().toString();
+        // The JWT filter resolves the caller's roles from the database, so the
+        // token's subject must be a resolvable account holding the ADMIN role
+        // in auth_schema.user_roles (the token claims carry only a snapshot).
+        String userId = seedActiveUser("security.ops-admin@example.com", "USER", "ADMIN").toString();
         AccessToken accessToken = issueAccessToken.issue(userId, List.of("ADMIN"), "FREE");
         String compactToken = accessToken.value();
 
@@ -310,8 +348,9 @@ class SecurityConfigIntegrationTest {
         // ---- the JWT filter accepts the valid token on the protected ops surface ----
         // /actuator/prometheus requires the ADMIN authority, so a 200 proves the
         // whole chain end to end: local RS256 verification (signature, kid, exp) via
-        // the cached JWKS, security-context population with the authorities derived
-        // from the verified roles claim, and a successful authorization decision.
+        // the cached JWKS, database-backed resolution of the caller's current
+        // roles and effective permissions into Spring Security authorities, and a
+        // successful authorization decision against those authorities.
         ResponseEntity<String> accepted = getWithBearer(OPS_ENDPOINT, compactToken);
         assertThat(accepted.getStatusCode())
                 .as("a valid, unexpired RS256 token with the ADMIN role must be accepted and authorized")
@@ -379,9 +418,12 @@ class SecurityConfigIntegrationTest {
 
     @Test
     void When_Authenticated_Caller_Lacks_Required_Authority_Then_403_Problem_Response_Is_Returned() {
-        String userId = UUID.randomUUID().toString();
+        // A resolvable account holding only the USER role: the filter maps the
+        // database-resolved roles into authorities, and none of them grants the
+        // ADMIN authority required by the protected ops surface.
+        String userId = seedActiveUser("security.plain-user@example.com", "USER").toString();
 
-        // A perfectly valid token whose roles do NOT include the ADMIN authority
+        // A perfectly valid token whose account does NOT hold the ADMIN authority
         // required by the protected ops surface.
         AccessToken userToken = issueAccessToken.issue(userId, List.of("USER"), "FREE");
 
@@ -402,8 +444,8 @@ class SecurityConfigIntegrationTest {
                 .as("the problem body must report the 403 status")
                 .isEqualTo(403);
         assertThat(problem.get("code").asText())
-                .as("the problem body must carry the stable FORBIDDEN code")
-                .isEqualTo("FORBIDDEN");
+                .as("the problem body must carry the stable INSUFFICIENT_PERMISSION code")
+                .isEqualTo("INSUFFICIENT_PERMISSION");
         assertThat(problem.get("instance").asText())
                 .as("the problem instance must point at the rejected endpoint")
                 .isEqualTo(OPS_ENDPOINT);
@@ -414,9 +456,124 @@ class SecurityConfigIntegrationTest {
     }
 
     @Test
+    void When_Authenticated_Caller_Lacks_Required_Permission_Then_403_Insufficient_Permission_Without_Hint() {
+        double deniedBefore = counterCount(AUTHORIZATION_OUTCOMES_METER, "denied_missing_permission");
+
+        // A resolvable USER account and a second target account: the caller's
+        // effective permissions (profile:read, urls:*, analytics:read,
+        // apikeys:*) do not include the roles:assign permission required by
+        // the role-admin endpoint.
+        String actingUserId = seedActiveUser("security.role-caller@example.com", "USER").toString();
+        UUID targetUserId = seedActiveUser("security.role-target@example.com", "USER");
+        AccessToken userToken = issueAccessToken.issue(actingUserId, List.of("USER"), "FREE");
+
+        String grantEndpoint = "/api/v1/users/" + targetUserId + "/roles";
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.setBearerAuth(userToken.value());
+
+        ResponseEntity<String> response = restTemplate.exchange(grantEndpoint, HttpMethod.POST,
+                new HttpEntity<>("{\"role\": \"ADMIN\"}", headers), String.class);
+
+        // ---- 403 problem+json with the stable INSUFFICIENT_PERMISSION code ----
+        assertThat(response.getStatusCode())
+                .as("a valid USER token lacking the required permission must be rejected with 403")
+                .isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(response.getHeaders().getContentType()).isNotNull();
+        assertThat(response.getHeaders().getContentType()
+                .isCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .as("the method-security denial must render an RFC 7807 application/problem+json body")
+                .isTrue();
+
+        JsonNode problem = readJson(response);
+        assertThat(problem.get("status").asInt())
+                .as("the problem body must report the 403 status")
+                .isEqualTo(403);
+        assertThat(problem.get("code").asText())
+                .as("the problem body must carry the stable INSUFFICIENT_PERMISSION code")
+                .isEqualTo("INSUFFICIENT_PERMISSION");
+        assertThat(problem.get("instance").asText())
+                .as("the problem instance must point at the rejected role-admin endpoint")
+                .isEqualTo(grantEndpoint);
+        assertThat(problem.get("detail").asText())
+                .as("the 403 detail must stay generic and non-empty")
+                .isEqualTo("The caller is not permitted to perform this action.");
+
+        // ---- the denial must not hint at the required permission ----
+        assertThat(response.getBody())
+                .as("the 403 body must never mention the roles:assign permission or any specific permission")
+                .doesNotContain("roles:assign")
+                .doesNotContain("assign");
+
+        // ---- the denied-missing-permission metric counter is incremented ----
+        assertThat(counterCount(AUTHORIZATION_OUTCOMES_METER, "denied_missing_permission"))
+                .as("the method-security denial must be counted as a denied-missing-permission outcome")
+                .isEqualTo(deniedBefore + 1.0);
+
+        // ---- no business logic executed: the target's roles are untouched ----
+        Integer grantedAdminRows = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM auth_schema.user_roles WHERE user_id = ? AND role_name = 'ADMIN'",
+                Integer.class, targetUserId);
+        assertThat(grantedAdminRows)
+                .as("the rejected grant must not have mutated the target's roles")
+                .isZero();
+        assertNoSessionCookieIssued(response, "POST " + grantEndpoint + " with a USER-role token");
+    }
+
+    @Test
+    void When_New_Endpoints_Are_Called_Without_Token_Then_401_And_Public_Paths_Remain_Open() {
+        UUID targetUserId = UUID.randomUUID();
+
+        // ---- the new identity endpoints answer 401 without a token ----
+        assertProtectedByProblem401(restTemplate.getForEntity(ME_ENDPOINT, String.class), ME_ENDPOINT);
+        assertProtectedByProblem401(
+                restTemplate.getForEntity(PERMISSIONS_ENDPOINT, String.class), PERMISSIONS_ENDPOINT);
+
+        // ---- the new role-admin endpoints answer 401 without a token ----
+        String grantEndpoint = "/api/v1/users/" + targetUserId + "/roles";
+        assertProtectedByProblem401(
+                postJson(grantEndpoint, "{\"role\": \"ADMIN\"}"), grantEndpoint);
+        String revokeEndpoint = "/api/v1/users/" + targetUserId + "/roles/ADMIN";
+        HttpHeaders deleteHeaders = new HttpHeaders();
+        assertProtectedByProblem401(
+                restTemplate.exchange(revokeEndpoint, HttpMethod.DELETE,
+                        new HttpEntity<>(deleteHeaders), String.class), revokeEndpoint);
+
+        // ---- the public paths remain reachable without authentication ----
+        ResponseEntity<String> register = postJson(REGISTRATION_ENDPOINT, "{}");
+        assertThat(register.getStatusCode())
+                .as("unauthenticated POST %s must stay reachable (permitAll)", REGISTRATION_ENDPOINT)
+                .isNotIn(HttpStatus.UNAUTHORIZED, HttpStatus.FORBIDDEN);
+        assertThat(readJson(register).get("instance").asText())
+                .as("the problem instance proves the request reached the registration endpoint")
+                .isEqualTo(REGISTRATION_ENDPOINT);
+
+        HttpHeaders loginHeaders = new HttpHeaders();
+        loginHeaders.setContentType(MediaType.APPLICATION_JSON);
+        ResponseEntity<String> login = restTemplate.postForEntity(
+                LOGIN_ENDPOINT, new HttpEntity<>("{}", loginHeaders), String.class);
+        assertThat(login.getStatusCode())
+                .as("unauthenticated POST %s must stay reachable (permitAll)", LOGIN_ENDPOINT)
+                .isNotIn(HttpStatus.UNAUTHORIZED, HttpStatus.FORBIDDEN);
+        assertThat(readJson(login).get("instance").asText())
+                .as("the problem instance proves the request reached the login endpoint")
+                .isEqualTo(LOGIN_ENDPOINT);
+
+        ResponseEntity<String> jwks = restTemplate.getForEntity(JWKS_ENDPOINT, String.class);
+        assertThat(jwks.getStatusCode())
+                .as("unauthenticated GET %s must stay reachable and answer 200 (permitAll)", JWKS_ENDPOINT)
+                .isEqualTo(HttpStatus.OK);
+        assertThat(parseJwks(jwks).getKeys())
+                .as("the JWKS document must still publish the active signing key without authentication")
+                .isNotEmpty();
+    }
+
+    @Test
     void When_Logout_Is_Called_Then_Current_Access_Token_Is_Blacklisted_And_Rejected_On_Next_Protected_Request()
             throws Exception {
-        String userId = UUID.randomUUID().toString();
+        // The blacklist flow needs a resolvable account (the filter resolves the
+        // subject's roles from the database before any revocation decision).
+        String userId = seedActiveUser("security.session-owner@example.com", "USER").toString();
         AccessToken accessToken = issueAccessToken.issue(userId, List.of("USER"), "FREE");
         String compactToken = accessToken.value();
 
@@ -495,7 +652,8 @@ class SecurityConfigIntegrationTest {
         // Both blacklisted-token requests above incremented the revocation-rejection
         // counter, proving the 401s were blacklist hits rather than signature or
         // expiry failures.
-        AccessToken adminToken = issueAccessToken.issue(UUID.randomUUID().toString(), List.of("ADMIN"), "FREE");
+        String scraperAdminId = seedActiveUser("security.ops-scraper@example.com", "USER", "ADMIN").toString();
+        AccessToken adminToken = issueAccessToken.issue(scraperAdminId, List.of("ADMIN"), "FREE");
         ResponseEntity<String> scrape = getWithBearer(OPS_ENDPOINT, adminToken.value());
         assertThat(scrape.getStatusCode())
                 .as("a fresh ADMIN token must still be able to scrape the ops surface")
@@ -581,6 +739,33 @@ class SecurityConfigIntegrationTest {
     // ------------------------------------------------------------------
 
     /**
+     * Seeds a directly-persisted ACTIVE user with the given roles so the
+     * security chain can resolve the account behind a bearer token — the JWT
+     * filter loads the caller's current roles and effective permissions from
+     * the database and fails closed for unresolvable subjects.
+     */
+    private UUID seedActiveUser(String email, String... roles) {
+        UUID userId = UUID.randomUUID();
+        Instant now = Instant.now();
+        jdbcTemplate.update(
+                "INSERT INTO auth_schema.users (id, email, display_name, status, tier, "
+                        + "failed_login_attempts, locked_until, created_at, last_login_at, version) "
+                        + "VALUES (?, ?, ?, 'ACTIVE', 'FREE', 0, NULL, ?, NULL, 0)",
+                userId, email, "Seeded User", Timestamp.from(now));
+        for (String role : roles) {
+            jdbcTemplate.update(
+                    "INSERT INTO auth_schema.user_roles (user_id, role_name) VALUES (?, ?)",
+                    userId, role);
+        }
+        return userId;
+    }
+
+    /** The current value of an authorization-outcome counter. */
+    private double counterCount(String meterName, String outcome) {
+        return meterRegistry.get(meterName).tag(OUTCOME_TAG, outcome).counter().count();
+    }
+
+    /**
      * Sends a GET request with an {@code Authorization: Bearer} header, plus
      * optional extra headers (used for the internal service credential).
      */
@@ -618,13 +803,13 @@ class SecurityConfigIntegrationTest {
     }
 
     /**
-     * Asserts that a session-management endpoint called without an access token
-     * is rejected by the deny-by-default filter chain with the consistent 401
-     * RFC 7807 problem response.
+     * Asserts that a request to a protected endpoint sent without an access
+     * token is rejected by the deny-by-default filter chain with the
+     * consistent 401 RFC 7807 problem response.
      */
     private void assertProtectedByProblem401(ResponseEntity<String> response, String path) {
         assertThat(response.getStatusCode())
-                .as("unauthenticated POST %s must be rejected with 401 by the deny-by-default "
+                .as("unauthenticated request to %s must be rejected with 401 by the deny-by-default "
                         + "filter chain (the endpoint requires a valid access token)", path)
                 .isEqualTo(HttpStatus.UNAUTHORIZED);
         assertThat(response.getHeaders().getContentType()).isNotNull();
@@ -647,7 +832,7 @@ class SecurityConfigIntegrationTest {
         assertThat(detail)
                 .as("the 401 detail must stay generic and non-empty")
                 .isNotBlank();
-        assertNoSessionCookieIssued(response, "POST " + path + " without an access token");
+        assertNoSessionCookieIssued(response, "request to " + path + " without an access token");
     }
 
     /**
