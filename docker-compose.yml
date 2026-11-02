@@ -14,12 +14,12 @@
 # Vault stays disabled and the service generates an ephemeral RSA signing key
 # at boot plus the development internal-key fallback ("dev-internal-key").
 #
-# `docker compose --env-file .env.docker up -d --build` activates the "vault"
-# profile (COMPOSE_PROFILES=vault): the auth-service then resolves both the
-# RSA signing key and the internal service key from the seeded Vault dev
-# server at startup. The signing-key material for the seeder is provided via
-# SIGNING_PRIVATE_KEY_B64 / SIGNING_PUBLIC_KEY_B64 (exported by
-# ./e2e-tests.sh, which generates a fresh keypair per run).
+# `docker compose --profile vault up -d --build` (run by ./e2e-tests.sh with
+# VAULT_ENABLED=true and a generated keypair exported via
+# SIGNING_PRIVATE_KEY_B64 / SIGNING_PUBLIC_KEY_B64) starts the Vault dev
+# server and its seeder: the auth-service then resolves both the RSA signing
+# key and the internal service key from the seeded Vault dev server at
+# startup.
 # =============================================================================
 name: auth-service-stack
 
