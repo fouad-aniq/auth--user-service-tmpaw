@@ -15,19 +15,27 @@ import org.springframework.security.web.AuthenticationEntryPoint;
 import org.springframework.web.filter.OncePerRequestFilter;
 
 import java.io.IOException;
+import java.util.LinkedHashSet;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 /**
  * Reads the {@code Authorization: Bearer} header, verifies the token locally via
  * the shared {@link JwtVerifier} (signature, expiry, blacklist, session marker),
- * and populates the security context with an authenticated
- * {@link AuthenticatedPrincipal} (userId, roles, tier, jti, tokenExpiresAt) for
- * the request duration.
+ * then resolves the caller's CURRENT roles and effective permissions from the
+ * database via {@link PermissionResolver} (token claims are only a snapshot) and
+ * maps them into Spring Security authorities (a {@code ROLE_} prefix for each
+ * role plus one authority per {@code resource:action} permission) so
+ * {@code @PreAuthorize('hasAuthority(...)')} works uniformly across all
+ * protected endpoints.
  *
- * <p>On any failure the filter delegates to the {@link AuthenticationEntryPoint}
- * — it never throws raw exceptions. A request without a token stays
- * unauthenticated and deny-by-default rules decide the outcome.</p>
+ * <p>Revocation checks continue to run before permission evaluation. On any
+ * failure the filter delegates to the {@link AuthenticationEntryPoint} — it
+ * never throws raw exceptions. A request without a token stays unauthenticated
+ * and deny-by-default rules decide the outcome.</p>
+ *
+ * <p>If the account no longer exists (permission resolution fails), the token is
+ * treated as invalid and rejected with 401 — a suspended/deleted account cannot
+ * act on stale token claims.</p>
  *
  * <p>On {@link RevocationStoreUnavailableException} the filter fails closed —
  * rejects with 401 and never silently accepts a potentially revoked token.</p>
@@ -43,17 +51,21 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
     private static final String AUTHORIZATION_HEADER = "Authorization";
     private static final String BEARER_PREFIX = "Bearer ";
     private static final String INTERNAL_PATH_PREFIX = "/internal/";
+    private static final String ROLE_PREFIX = "ROLE_";
 
     private final JwtVerifier jwtVerifier;
     private final AuthMetrics authMetrics;
     private final AuthenticationEntryPoint authenticationEntryPoint;
+    private final PermissionResolver permissionResolver;
 
     public JwtAuthenticationFilter(JwtVerifier jwtVerifier,
                                    AuthMetrics authMetrics,
-                                   AuthenticationEntryPoint authenticationEntryPoint) {
+                                   AuthenticationEntryPoint authenticationEntryPoint,
+                                   PermissionResolver permissionResolver) {
         this.jwtVerifier = jwtVerifier;
         this.authMetrics = authMetrics;
         this.authenticationEntryPoint = authenticationEntryPoint;
+        this.permissionResolver = permissionResolver;
     }
 
     @Override
@@ -89,11 +101,11 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
 
         try {
             VerifiedTokenClaims claims = jwtVerifier.verify(token);
+            ResolvedPermissions resolved = permissionResolver.resolveFor(claims.sub());
             AuthenticatedPrincipal principal = AuthenticatedPrincipal.of(
-                    claims.sub(), claims.roles(), claims.tier(), claims.jti(), claims.exp());
-            Set<SimpleGrantedAuthority> authorities = claims.roles().stream()
-                    .map(SimpleGrantedAuthority::new)
-                    .collect(Collectors.toUnmodifiableSet());
+                    claims.sub(), resolved.roles(), resolved.permissions(),
+                    claims.tier(), claims.jti(), claims.exp());
+            Set<SimpleGrantedAuthority> authorities = buildAuthorities(resolved);
             UsernamePasswordAuthenticationToken authentication =
                     new UsernamePasswordAuthenticationToken(principal, null, authorities);
             SecurityContextHolder.getContext().setAuthentication(authentication);
@@ -116,6 +128,26 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
             SecurityContextHolder.clearContext();
             authenticationEntryPoint.commence(request, response,
                     new BadCredentialsException("Revocation store unavailable", ex));
+        } catch (RuntimeException ex) {
+            // Permission resolution failed (for example the account no longer
+            // exists). Treat the token as invalid and fail closed with 401 so a
+            // suspended/deleted account cannot act on stale token claims.
+            log.debug("Permission resolution failed; rejecting token");
+            authMetrics.recordJwtValidationInvalidSignature();
+            SecurityContextHolder.clearContext();
+            authenticationEntryPoint.commence(request, response,
+                    new BadCredentialsException("Token subject is not resolvable", ex));
         }
+    }
+
+    private Set<SimpleGrantedAuthority> buildAuthorities(ResolvedPermissions resolved) {
+        Set<SimpleGrantedAuthority> authorities = new LinkedHashSet<>();
+        for (String role : resolved.roles()) {
+            authorities.add(new SimpleGrantedAuthority(ROLE_PREFIX + role));
+        }
+        for (String permission : resolved.permissions()) {
+            authorities.add(new SimpleGrantedAuthority(permission));
+        }
+        return authorities;
     }
 }

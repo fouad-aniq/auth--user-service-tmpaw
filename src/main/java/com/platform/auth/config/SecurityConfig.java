@@ -3,6 +3,7 @@ package com.platform.auth.config;
 import com.platform.auth.common.security.InternalServiceIdentityFilter;
 import com.platform.auth.common.security.JwtAuthenticationFilter;
 import com.platform.auth.common.security.JwtVerifier;
+import com.platform.auth.common.security.PermissionResolver;
 import com.platform.auth.common.security.RestAccessDeniedHandler;
 import com.platform.auth.common.security.RestAuthenticationEntryPoint;
 import com.platform.auth.common.web.ApiVersionFilter;
@@ -12,6 +13,7 @@ import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
@@ -33,11 +35,12 @@ import java.util.List;
  * Every other endpoint requires explicit authentication. No server-side session
  * is ever created.</p>
  *
- * <p>The actuator operational surface beyond the health probes
- * ({@code /actuator/**}) requires the {@code ADMIN} authority granted from the
- * verified roles claim of the bearer token, so an authenticated caller whose
- * roles do not include ADMIN is rejected with a consistent 403 problem
- * response carrying the stable {@code FORBIDDEN} code.</p>
+ * <p>Method security is enabled so {@code @PreAuthorize('hasAuthority(...)')}
+ * enforces fine-grained permissions before business logic on the identity
+ * endpoints ({@code profile:read}) and the role-admin endpoints
+ * ({@code roles:assign}). The JWT filter resolves the caller's current roles and
+ * effective permissions from the database and maps them into Spring Security
+ * authorities so these checks evaluate against fresh account state.</p>
  *
  * <p>The internal service-identity filter is registered before the JWT filter
  * and before the API-version filter on {@code /internal/*} so unauthenticated
@@ -48,6 +51,7 @@ import java.util.List;
  */
 @Configuration
 @EnableWebSecurity
+@EnableMethodSecurity
 public class SecurityConfig {
 
     private static final String REGISTRATION_ENDPOINT = "/api/auth/register";
@@ -56,7 +60,13 @@ public class SecurityConfig {
     private static final String ACTUATOR_HEALTH_ENDPOINTS = "/actuator/health/**";
     private static final String ACTUATOR_ENDPOINTS = "/actuator/**";
     private static final String INTERNAL_PATH_PATTERN = "/internal/**";
-    private static final String ADMIN_AUTHORITY = "ADMIN";
+    /**
+     * The JWT filter maps each resolved role into a {@code ROLE_}-prefixed
+     * authority ({@code ROLE_ADMIN}), so the actuator ops surface must use
+     * {@code hasRole} (which applies the same prefix) rather than a bare
+     * {@code hasAuthority("ADMIN")} that would never match.
+     */
+    private static final String ADMIN_ROLE = "ADMIN";
 
     private final List<String> corsAllowedOrigins;
     private final JwtVerifier jwtVerifier;
@@ -65,6 +75,7 @@ public class SecurityConfig {
     private final RestAccessDeniedHandler restAccessDeniedHandler;
     private final InternalServiceIdentityFilter internalServiceIdentityFilter;
     private final ApiVersionFilter apiVersionFilter;
+    private final PermissionResolver permissionResolver;
 
     public SecurityConfig(
             @Value("${auth.cors.allowed-origins:http://localhost:3000,http://localhost:4200}")
@@ -74,7 +85,8 @@ public class SecurityConfig {
             RestAuthenticationEntryPoint restAuthenticationEntryPoint,
             RestAccessDeniedHandler restAccessDeniedHandler,
             InternalServiceIdentityFilter internalServiceIdentityFilter,
-            ApiVersionFilter apiVersionFilter) {
+            ApiVersionFilter apiVersionFilter,
+            PermissionResolver permissionResolver) {
         this.corsAllowedOrigins = List.copyOf(corsAllowedOrigins);
         this.jwtVerifier = jwtVerifier;
         this.authMetrics = authMetrics;
@@ -82,21 +94,26 @@ public class SecurityConfig {
         this.restAccessDeniedHandler = restAccessDeniedHandler;
         this.internalServiceIdentityFilter = internalServiceIdentityFilter;
         this.apiVersionFilter = apiVersionFilter;
+        this.permissionResolver = permissionResolver;
     }
 
     /**
      * Stateless filter chain: CSRF disabled (no cookie-based auth), no server-side
      * session, no form login and no HTTP basic. Only the public authentication
      * surface and the actuator health probes are public; the actuator ops surface
-     * additionally requires the ADMIN authority from the verified roles claim so
+     * additionally requires the ADMIN role (the {@code ROLE_ADMIN} authority
+     * derived from the database-resolved roles) so
      * authenticated-but-underprivileged callers receive the consistent 403
-     * FORBIDDEN problem response; everything else is denied by default so
-     * unauthenticated requests to non-public endpoints are rejected.
+     * problem response; everything else is denied by default so
+     * unauthenticated requests to non-public endpoints are rejected. The new
+     * identity and role-admin endpoints require authentication; the role-admin
+     * endpoints additionally require the {@code roles:assign} authority enforced
+     * via {@code @PreAuthorize}.
      */
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
         JwtAuthenticationFilter jwtAuthenticationFilter =
-                new JwtAuthenticationFilter(jwtVerifier, authMetrics, restAuthenticationEntryPoint);
+                new JwtAuthenticationFilter(jwtVerifier, authMetrics, restAuthenticationEntryPoint, permissionResolver);
 
         http
                 .csrf(csrf -> csrf.disable())
@@ -113,7 +130,7 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.POST, LOGIN_ENDPOINT).permitAll()
                         .requestMatchers(HttpMethod.GET, JWKS_ENDPOINT).permitAll()
                         .requestMatchers(ACTUATOR_HEALTH_ENDPOINTS).permitAll()
-                        .requestMatchers(ACTUATOR_ENDPOINTS).hasAuthority(ADMIN_AUTHORITY)
+                        .requestMatchers(ACTUATOR_ENDPOINTS).hasRole(ADMIN_ROLE)
                         .requestMatchers(INTERNAL_PATH_PATTERN).authenticated()
                         .anyRequest().authenticated())
                 .addFilterBefore(internalServiceIdentityFilter, UsernamePasswordAuthenticationFilter.class)

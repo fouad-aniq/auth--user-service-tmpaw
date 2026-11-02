@@ -7,6 +7,11 @@ import com.platform.auth.common.security.RevocationStoreUnavailableException;
 import com.platform.auth.common.security.TokenValidationException;
 import com.platform.auth.credential.domain.WeakPasswordException;
 import com.platform.auth.observability.AuthMetrics;
+import com.platform.auth.role.application.ConcurrentRoleModificationException;
+import com.platform.auth.role.application.SelfAssignmentForbiddenException;
+import com.platform.auth.role.application.TargetUserNotFoundException;
+import com.platform.auth.role.application.UnknownRoleException;
+import com.platform.auth.role.application.UserRoleNonRevocableException;
 import com.platform.auth.user.application.EmailAlreadyRegisteredException;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
@@ -33,6 +38,10 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
  * <p>Every refresh failure (unknown, expired, already-used, revoked, replayed, non-owned,
  * or account no longer allowed to authenticate) maps to a byte-identical 401
  * INVALID_REFRESH_TOKEN problem; the handler never discloses which condition applied.</p>
+ *
+ * <p>Role-admin failures map to their stable codes: SELF_ASSIGNMENT_FORBIDDEN (403),
+ * USER_ROLE_NON_REVOCABLE (400), UNKNOWN_ROLE (400), USER_NOT_FOUND (404), and
+ * CONCURRENT_MODIFICATION (409). The 403 detail never hints at the required permission.</p>
  */
 @RestControllerAdvice
 public class GlobalExceptionHandler {
@@ -168,6 +177,73 @@ public class GlobalExceptionHandler {
         ApiProblem problem = ApiProblem.of(code,
                 "Authentication failed. The supplied token is not valid.", instance);
         return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    @ExceptionHandler(SelfAssignmentForbiddenException.class)
+    public ResponseEntity<ApiProblem> onSelfAssignmentForbidden(SelfAssignmentForbiddenException ex,
+                                                                HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        ApiProblem problem = ApiProblem.of(ErrorCode.SELF_ASSIGNMENT_FORBIDDEN,
+                "A caller cannot grant or revoke a role for themselves.", instance);
+        return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    @ExceptionHandler(UserRoleNonRevocableException.class)
+    public ResponseEntity<ApiProblem> onUserRoleNonRevocable(UserRoleNonRevocableException ex,
+                                                             HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        ApiProblem problem = ApiProblem.of(ErrorCode.USER_ROLE_NON_REVOCABLE,
+                "The USER role can never be revoked.", instance);
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    @ExceptionHandler(UnknownRoleException.class)
+    public ResponseEntity<ApiProblem> onUnknownRole(UnknownRoleException ex,
+                                                    HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        ApiProblem problem = ApiProblem.of(ErrorCode.UNKNOWN_ROLE,
+                "The requested role is not recognized.", instance);
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    @ExceptionHandler(ConcurrentRoleModificationException.class)
+    public ResponseEntity<ApiProblem> onConcurrentRoleModification(ConcurrentRoleModificationException ex,
+                                                                   HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        ApiProblem problem = ApiProblem.of(ErrorCode.CONCURRENT_MODIFICATION,
+                "The user was modified concurrently. Please retry the operation.", instance);
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    @ExceptionHandler(TargetUserNotFoundException.class)
+    public ResponseEntity<ApiProblem> onTargetUserNotFound(TargetUserNotFoundException ex,
+                                                           HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        ApiProblem problem = ApiProblem.of(ErrorCode.USER_NOT_FOUND,
+                "The target user does not exist.", instance);
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    @ExceptionHandler(ResourceNotOwnedException.class)
+    public ResponseEntity<ApiProblem> onResourceNotOwned(ResourceNotOwnedException ex,
+                                                         HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        authMetrics.recordAuthorizationDeniedOwnership();
+        ApiProblem problem = ApiProblem.of(ErrorCode.RESOURCE_NOT_OWNED,
+                "The caller does not own the requested resource.", instance);
+        return ResponseEntity.status(HttpStatus.FORBIDDEN)
                 .contentType(MediaType.APPLICATION_PROBLEM_JSON)
                 .body(problem);
     }

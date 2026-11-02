@@ -6,9 +6,9 @@ import org.springframework.stereotype.Component;
 
 /**
  * Authentication, token-issuance, JWKS, JWT-validation, internal-caller,
- * refresh/logout, revocation-rejection, and Redis-degradation metrics.
- * Counters are created once at construction and cached by the meter registry,
- * so recording is cheap on the request path.
+ * refresh/logout, revocation-rejection, Redis-degradation, authorization-outcome,
+ * and role-change metrics. Counters are created once at construction and cached
+ * by the meter registry, so recording is cheap on the request path.
  */
 @Component
 public class AuthMetrics {
@@ -18,6 +18,8 @@ public class AuthMetrics {
     private static final String INTERNAL_CALLER = "auth.internal.caller";
     private static final String REFRESH_OUTCOMES = "auth.refresh.outcomes";
     private static final String LOGOUT_OUTCOMES = "auth.logout.outcomes";
+    private static final String AUTHORIZATION_OUTCOMES = "auth.authorization.outcomes";
+    private static final String ROLE_CHANGES = "auth.role.changes";
     private static final String OUTCOME_TAG = "outcome";
 
     private final MeterRegistry meterRegistry;
@@ -41,6 +43,11 @@ public class AuthMetrics {
     private final Counter logoutAllSuccessCounter;
     private final Counter revocationRejectionCounter;
     private final Counter revocationStoreDegradationCounter;
+    private final Counter authorizationAllowedCounter;
+    private final Counter authorizationDeniedMissingPermissionCounter;
+    private final Counter authorizationDeniedOwnershipCounter;
+    private final Counter roleGrantedCounter;
+    private final Counter roleRevokedCounter;
 
     public AuthMetrics(MeterRegistry meterRegistry) {
         this.meterRegistry = meterRegistry;
@@ -77,6 +84,11 @@ public class AuthMetrics {
         this.revocationStoreDegradationCounter = Counter.builder("auth.revocation.store.degradation")
                 .description("Redis-unavailable degradation events on revocation-sensitive paths")
                 .register(meterRegistry);
+        this.authorizationAllowedCounter = authorizationOutcome("allowed");
+        this.authorizationDeniedMissingPermissionCounter = authorizationOutcome("denied_missing_permission");
+        this.authorizationDeniedOwnershipCounter = authorizationOutcome("denied_ownership");
+        this.roleGrantedCounter = roleChange("granted");
+        this.roleRevokedCounter = roleChange("revoked");
     }
 
     public void recordLoginSuccess() {
@@ -159,6 +171,26 @@ public class AuthMetrics {
         revocationStoreDegradationCounter.increment();
     }
 
+    public void recordAuthorizationAllowed() {
+        authorizationAllowedCounter.increment();
+    }
+
+    public void recordAuthorizationDeniedMissingPermission() {
+        authorizationDeniedMissingPermissionCounter.increment();
+    }
+
+    public void recordAuthorizationDeniedOwnership() {
+        authorizationDeniedOwnershipCounter.increment();
+    }
+
+    public void recordRoleGranted() {
+        roleGrantedCounter.increment();
+    }
+
+    public void recordRoleRevoked() {
+        roleRevokedCounter.increment();
+    }
+
     private Counter loginOutcome(String outcome) {
         return Counter.builder(LOGIN_OUTCOMES)
                 .description("Login outcomes by category")
@@ -183,6 +215,20 @@ public class AuthMetrics {
     private Counter logoutOutcome(String outcome) {
         return Counter.builder(LOGOUT_OUTCOMES)
                 .description("Logout outcomes by category")
+                .tag(OUTCOME_TAG, outcome)
+                .register(meterRegistry);
+    }
+
+    private Counter authorizationOutcome(String outcome) {
+        return Counter.builder(AUTHORIZATION_OUTCOMES)
+                .description("Authorization outcomes by category")
+                .tag(OUTCOME_TAG, outcome)
+                .register(meterRegistry);
+    }
+
+    private Counter roleChange(String outcome) {
+        return Counter.builder(ROLE_CHANGES)
+                .description("Role change outcomes by category")
                 .tag(OUTCOME_TAG, outcome)
                 .register(meterRegistry);
     }

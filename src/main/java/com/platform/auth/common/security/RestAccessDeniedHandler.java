@@ -3,6 +3,7 @@ package com.platform.auth.common.security;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.auth.common.error.ApiProblem;
 import com.platform.auth.common.error.ErrorCode;
+import com.platform.auth.observability.AuthMetrics;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpStatus;
@@ -15,22 +16,28 @@ import java.io.IOException;
 
 /**
  * Emits a 403 RFC 7807 {@code application/problem+json} response with the
- * stable {@code FORBIDDEN} code for authenticated callers lacking the required
- * authority, so 401 vs 403 is predictable and machine-readable.
+ * stable {@code INSUFFICIENT_PERMISSION} code for authenticated callers lacking
+ * the required authority, including {@code @PreAuthorize} method-security
+ * denials. The detail text never hints at the required permission, role, or
+ * that {@code roles:assign} exists. Increments the denied-missing-permission
+ * metric counter.
  */
 @Component
 public class RestAccessDeniedHandler implements AccessDeniedHandler {
 
     private final ObjectMapper objectMapper;
+    private final AuthMetrics authMetrics;
 
-    public RestAccessDeniedHandler(ObjectMapper objectMapper) {
+    public RestAccessDeniedHandler(ObjectMapper objectMapper, AuthMetrics authMetrics) {
         this.objectMapper = objectMapper;
+        this.authMetrics = authMetrics;
     }
 
     @Override
     public void handle(HttpServletRequest request, HttpServletResponse response,
                        AccessDeniedException accessDeniedException) throws IOException {
-        ApiProblem problem = ApiProblem.of(ErrorCode.FORBIDDEN,
+        authMetrics.recordAuthorizationDeniedMissingPermission();
+        ApiProblem problem = ApiProblem.of(ErrorCode.INSUFFICIENT_PERMISSION,
                 "The caller is not permitted to perform this action.",
                 request.getRequestURI());
         response.setStatus(HttpStatus.FORBIDDEN.value());
