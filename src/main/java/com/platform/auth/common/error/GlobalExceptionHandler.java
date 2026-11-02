@@ -20,6 +20,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -246,6 +247,22 @@ public class GlobalExceptionHandler {
         return ResponseEntity.status(HttpStatus.FORBIDDEN)
                 .contentType(MediaType.APPLICATION_PROBLEM_JSON)
                 .body(problem);
+    }
+
+    /**
+     * Spring Security's {@link AccessDeniedException} — thrown by
+     * {@code @PreAuthorize} method-security denials — must propagate to the
+     * security chain's {@code RestAccessDeniedHandler}, which renders the 403
+     * problem response with the stable {@code INSUFFICIENT_PERMISSION} code,
+     * never hints at the required permission, and counts the
+     * denied-missing-permission outcome. The catch-all handler below would
+     * otherwise swallow it into a misleading 500, so it is rethrown for the
+     * security filter chain to handle.
+     */
+    @ExceptionHandler(AccessDeniedException.class)
+    public ResponseEntity<ApiProblem> onAccessDenied(AccessDeniedException ex)
+            throws AccessDeniedException {
+        throw ex;
     }
 
     @ExceptionHandler(IllegalArgumentException.class)
