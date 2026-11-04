@@ -6,7 +6,7 @@ import org.slf4j.MDC;
 import org.springframework.stereotype.Component;
 
 /**
- * Structured audit logger for admin user-status changes.
+ * Structured audit logger for admin user-status and tier changes.
  *
  * <p>Emits JSON log lines carrying the correlation id, acting principal,
  * target user, transition, and outcome only. Never logs passwords, tokens,
@@ -19,12 +19,6 @@ public class UserAdminAuditLogger {
 
     /**
      * Logs a successful status change.
-     *
-     * @param actingPrincipalId the acting principal id
-     * @param targetUserId      the target user id
-     * @param fromStatus        the previous status
-     * @param toStatus          the new status
-     * @param outcome           the outcome label
      */
     public void logStatusChanged(String actingPrincipalId, String targetUserId,
                                  String fromStatus, String toStatus, String outcome) {
@@ -48,11 +42,6 @@ public class UserAdminAuditLogger {
 
     /**
      * Logs a rejected status change with the stable reason code.
-     *
-     * @param actingPrincipalId the acting principal id
-     * @param targetUserId      the target user id
-     * @param targetStatus      the requested target status
-     * @param reasonCode        the stable reason code
      */
     public void logStatusChangeRejected(String actingPrincipalId, String targetUserId,
                                         String targetStatus, String reasonCode) {
@@ -68,6 +57,50 @@ public class UserAdminAuditLogger {
             MDC.remove("actor");
             MDC.remove("targetUser");
             MDC.remove("targetStatus");
+            MDC.remove("reasonCode");
+        }
+    }
+
+    /**
+     * Logs a successful tier change.
+     */
+    public void logTierChanged(String actingPrincipalId, String targetUserId,
+                               String fromTier, String toTier, String outcome) {
+        MDC.put("event", "user.tier.change");
+        try {
+            MDC.put("actor", actingPrincipalId);
+            MDC.put("targetUser", targetUserId);
+            MDC.put("fromTier", fromTier);
+            MDC.put("toTier", toTier);
+            MDC.put("outcome", outcome);
+            auditLog.info("user tier changed");
+        } finally {
+            MDC.remove("event");
+            MDC.remove("actor");
+            MDC.remove("targetUser");
+            MDC.remove("fromTier");
+            MDC.remove("toTier");
+            MDC.remove("outcome");
+        }
+    }
+
+    /**
+     * Logs a rejected tier change with the stable reason code.
+     */
+    public void logTierChangeRejected(String actingPrincipalId, String targetUserId,
+                                      String targetTier, String reasonCode) {
+        MDC.put("event", "user.tier.change.rejected");
+        MDC.put("actor", actingPrincipalId);
+        MDC.put("targetUser", targetUserId);
+        MDC.put("targetTier", targetTier);
+        MDC.put("reasonCode", reasonCode);
+        try {
+            auditLog.info("user tier change rejected");
+        } finally {
+            MDC.remove("event");
+            MDC.remove("actor");
+            MDC.remove("targetUser");
+            MDC.remove("targetTier");
             MDC.remove("reasonCode");
         }
     }

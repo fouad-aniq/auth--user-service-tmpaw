@@ -198,8 +198,22 @@ public class User {
         this.changedAt = at;
     }
 
-    public void changeTier(UserTier newTier) {
-        this.tier = Objects.requireNonNull(newTier, "newTier must not be null");
+    /**
+     * Changes the commercial tier. Enforces the no-op rule inside the aggregate
+     * (same tier → {@link TierUnchangedException}, no write) and records
+     * {@code changedBy} + {@code changedAt} for audit. The new tier flows into
+     * the tier claim of newly issued access tokens with no change to the token
+     * contract.
+     */
+    public void changeTier(UserTier newTier, String changedBy, Instant at) {
+        Objects.requireNonNull(newTier, "newTier must not be null");
+        Objects.requireNonNull(at, "at must not be null");
+        if (this.tier == newTier) {
+            throw new TierUnchangedException();
+        }
+        this.tier = newTier;
+        this.changedBy = changedBy;
+        this.changedAt = at;
     }
 
     public void grantRole(RoleName role) {

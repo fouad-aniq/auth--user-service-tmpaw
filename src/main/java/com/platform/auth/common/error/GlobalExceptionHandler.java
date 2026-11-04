@@ -1,5 +1,7 @@
 package com.platform.auth.common.error;
 
+import com.platform.auth.apikey.application.ApiKeyLimitReachedException;
+import com.platform.auth.apikey.application.ApiKeyNotFoundException;
 import com.platform.auth.authentication.application.AccountLockedException;
 import com.platform.auth.authentication.application.InvalidCredentialsException;
 import com.platform.auth.authentication.application.InvalidRefreshTokenException;
@@ -16,7 +18,9 @@ import com.platform.auth.role.application.UserRoleNonRevocableException;
 import com.platform.auth.user.application.ConcurrentUserModificationException;
 import com.platform.auth.user.application.EmailAlreadyRegisteredException;
 import com.platform.auth.user.application.InvalidStatusTransitionException;
+import com.platform.auth.user.application.InvalidTierException;
 import com.platform.auth.user.application.UserNotFoundException;
+import com.platform.auth.user.domain.TierUnchangedException;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -34,19 +38,6 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
  * Renders every failure as an RFC 7807 {@code application/problem+json} response with a
  * stable machine-readable {@code code} field. Internal details are never leaked to the
  * client; unexpected failures are logged server-side only.
- *
- * <p>Authentication failures are non-enumerating: unknown email, wrong password, and
- * suspended/pending accounts all produce a byte-identical 401 INVALID_CREDENTIALS body.
- * The only observable difference is ACCOUNT_LOCKED (423), which is returned only after a
- * correct password was supplied — proving the caller already knows the credential.</p>
- *
- * <p>Every refresh failure maps to a byte-identical 401 INVALID_REFRESH_TOKEN problem.
- * Every reset-confirm failure (unknown / expired / consumed / ineligible account) maps
- * to a byte-identical 400 INVALID_RESET_TOKEN problem; the handler never discloses which
- * condition applied.</p>
- *
- * <p>Admin lifecycle failures map to their stable codes: INVALID_STATUS_TRANSITION (409),
- * CONCURRENT_MODIFICATION (409), and USER_NOT_FOUND (404).</p>
  */
 @RestControllerAdvice
 public class GlobalExceptionHandler {
@@ -150,11 +141,6 @@ public class GlobalExceptionHandler {
                 .body(problem);
     }
 
-    /**
-     * Maps every reset-confirm failure (unknown / expired / consumed / ineligible
-     * account) to a byte-identical 400 INVALID_RESET_TOKEN problem; never
-     * discloses which condition applied (non-enumeration).
-     */
     @ExceptionHandler(InvalidResetTokenException.class)
     public ResponseEntity<ApiProblem> onInvalidResetToken(InvalidResetTokenException ex,
                                                           HttpServletRequest request) {
@@ -250,9 +236,6 @@ public class GlobalExceptionHandler {
                 .body(problem);
     }
 
-    /**
-     * Maps illegal account-status jumps to a 409 INVALID_STATUS_TRANSITION problem.
-     */
     @ExceptionHandler(InvalidStatusTransitionException.class)
     public ResponseEntity<ApiProblem> onInvalidStatusTransition(InvalidStatusTransitionException ex,
                                                                 HttpServletRequest request) {
@@ -264,10 +247,6 @@ public class GlobalExceptionHandler {
                 .body(problem);
     }
 
-    /**
-     * Maps optimistic-lock conflicts on the user aggregate to a 409
-     * CONCURRENT_MODIFICATION problem; the caller may retry.
-     */
     @ExceptionHandler(ConcurrentUserModificationException.class)
     public ResponseEntity<ApiProblem> onConcurrentUserModification(ConcurrentUserModificationException ex,
                                                                    HttpServletRequest request) {
@@ -279,9 +258,6 @@ public class GlobalExceptionHandler {
                 .body(problem);
     }
 
-    /**
-     * Maps unknown admin list/inspect/status targets to a 404 USER_NOT_FOUND problem.
-     */
     @ExceptionHandler(UserNotFoundException.class)
     public ResponseEntity<ApiProblem> onUserNotFound(UserNotFoundException ex,
                                                      HttpServletRequest request) {
@@ -301,6 +277,65 @@ public class GlobalExceptionHandler {
         ApiProblem problem = ApiProblem.of(ErrorCode.RESOURCE_NOT_OWNED,
                 "The caller does not own the requested resource.", instance);
         return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    /**
+     * Maps the 10-active-key cap rejection to a 409 API_KEY_LIMIT_REACHED problem
+     * whose detail tells the user to revoke an existing key first.
+     */
+    @ExceptionHandler(ApiKeyLimitReachedException.class)
+    public ResponseEntity<ApiProblem> onApiKeyLimitReached(ApiKeyLimitReachedException ex,
+                                                           HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        ApiProblem problem = ApiProblem.of(ErrorCode.API_KEY_LIMIT_REACHED,
+                "The maximum number of active API keys has been reached. Revoke an existing key before creating a new one.",
+                instance);
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    /**
+     * Maps unknown, revoked, expired, and non-owned keys to a byte-identical 404
+     * API_KEY_NOT_FOUND problem; never discloses which condition applied.
+     */
+    @ExceptionHandler(ApiKeyNotFoundException.class)
+    public ResponseEntity<ApiProblem> onApiKeyNotFound(ApiKeyNotFoundException ex,
+                                                       HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        ApiProblem problem = ApiProblem.of(ErrorCode.API_KEY_NOT_FOUND,
+                "The API key could not be found.", instance);
+        return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    /**
+     * Maps a no-op tier change to a 409 TIER_UNCHANGED problem.
+     */
+    @ExceptionHandler(TierUnchangedException.class)
+    public ResponseEntity<ApiProblem> onTierUnchanged(TierUnchangedException ex,
+                                                      HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        ApiProblem problem = ApiProblem.of(ErrorCode.TIER_UNCHANGED,
+                "The requested tier is already the current tier.", instance);
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(problem);
+    }
+
+    /**
+     * Maps an unrecognized tier value to a 400 INVALID_TIER problem.
+     */
+    @ExceptionHandler(InvalidTierException.class)
+    public ResponseEntity<ApiProblem> onInvalidTier(InvalidTierException ex,
+                                                    HttpServletRequest request) {
+        String instance = request.getRequestURI();
+        ApiProblem problem = ApiProblem.of(ErrorCode.INVALID_TIER,
+                "The submitted tier is not one of FREE, PRO, or ENTERPRISE.", instance);
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
                 .contentType(MediaType.APPLICATION_PROBLEM_JSON)
                 .body(problem);
     }

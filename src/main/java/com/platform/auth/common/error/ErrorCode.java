@@ -28,7 +28,11 @@ public enum ErrorCode {
     REVOCATION_STORE_UNAVAILABLE("REVOCATION_STORE_UNAVAILABLE", 503, "Service Unavailable"),
     INVALID_RESET_TOKEN("INVALID_RESET_TOKEN", 400, "Validation Error"),
     INVALID_STATUS_TRANSITION("INVALID_STATUS_TRANSITION", 409, "Conflict"),
-    RATE_LIMITED("RATE_LIMITED", 429, "Too Many Requests");
+    RATE_LIMITED("RATE_LIMITED", 429, "Too Many Requests"),
+    API_KEY_LIMIT_REACHED("API_KEY_LIMIT_REACHED", 409, "API Key Limit Reached"),
+    API_KEY_NOT_FOUND("API_KEY_NOT_FOUND", 404, "Not Found"),
+    TIER_UNCHANGED("TIER_UNCHANGED", 409, "Tier Unchanged"),
+    INVALID_TIER("INVALID_TIER", 400, "Invalid Tier");
 
     private final String code;
     private final int httpStatus;

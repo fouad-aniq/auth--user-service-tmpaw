@@ -13,7 +13,7 @@ import java.util.UUID;
  * MapStruct mapper between the ApiKey aggregate and its JPA entity.
  *
  * <p>Value objects are unwrapped to their primitive columns on the way to
- * persistence and wrapped back on the way to the domain.
+ * persistence and wrapped back on the way to the domain.</p>
  */
 @Mapper(componentModel = "spring")
 public interface ApiKeyEntityMapper {
@@ -27,11 +27,13 @@ public interface ApiKeyEntityMapper {
         return ApiKey.reconstitute(
                 ApiKeyId.of(entity.getId()),
                 UserId.of(entity.getUserId()),
+                entity.getLabel(),
                 toPrefix(entity.getPrefix()),
                 toKeyHash(entity.getKeyHash()),
                 entity.getStatus(),
                 entity.getCreatedAt(),
-                entity.getExpiresAt());
+                entity.getExpiresAt(),
+                entity.getLastUsedAt());
     }
 
     default ApiKeyPrefix toPrefix(String value) {
@@ -42,19 +44,19 @@ public interface ApiKeyEntityMapper {
         return value == null ? null : ApiKeyHash.fromEncoded(value);
     }
 
-    default UUID map(ApiKeyId id) {
+    default UUID toId(ApiKeyId id) {
         return id == null ? null : id.value();
     }
 
-    default UUID map(UserId userId) {
+    default UUID toUserId(UserId userId) {
         return userId == null ? null : userId.value();
     }
 
-    default String map(ApiKeyPrefix prefix) {
+    default String toPrefixValue(ApiKeyPrefix prefix) {
         return prefix == null ? null : prefix.value();
     }
 
-    default String map(ApiKeyHash hash) {
+    default String toKeyHashValue(ApiKeyHash hash) {
         return hash == null ? null : hash.value();
     }
 }

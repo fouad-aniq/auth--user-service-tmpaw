@@ -7,9 +7,9 @@ import org.springframework.stereotype.Component;
 /**
  * Authentication, token-issuance, JWKS, JWT-validation, internal-caller,
  * refresh/logout, revocation-rejection, Redis-degradation, authorization-outcome,
- * role-change, password-reset, and admin lifecycle metrics. Counters are created
- * once at construction and cached by the meter registry, so recording is cheap
- * on the request path.
+ * role-change, password-reset, admin lifecycle, API-key lifecycle, and tier-change
+ * metrics. Counters are created once at construction and cached by the meter
+ * registry, so recording is cheap on the request path.
  */
 @Component
 public class AuthMetrics {
@@ -56,6 +56,12 @@ public class AuthMetrics {
     private final Counter adminReadCounter;
     private final Counter adminStatusChangeCounter;
     private final Counter statusTransitionRejectedCounter;
+    private final Counter apiKeyCreatedCounter;
+    private final Counter apiKeysListedCounter;
+    private final Counter apiKeyRevokedCounter;
+    private final Counter apiKeyCapRejectedCounter;
+    private final Counter tierAssignedCounter;
+    private final Counter tierChangeRejectedCounter;
 
     public AuthMetrics(MeterRegistry meterRegistry) {
         this.meterRegistry = meterRegistry;
@@ -117,6 +123,24 @@ public class AuthMetrics {
                 .register(meterRegistry);
         this.statusTransitionRejectedCounter = Counter.builder("auth.admin.status.transition.rejected")
                 .description("Rejected status transitions")
+                .register(meterRegistry);
+        this.apiKeyCreatedCounter = Counter.builder("auth.apikey.created")
+                .description("API keys created")
+                .register(meterRegistry);
+        this.apiKeysListedCounter = Counter.builder("auth.apikey.listed")
+                .description("API-key listing operations")
+                .register(meterRegistry);
+        this.apiKeyRevokedCounter = Counter.builder("auth.apikey.revoked")
+                .description("API keys revoked (idempotent repeats still count)")
+                .register(meterRegistry);
+        this.apiKeyCapRejectedCounter = Counter.builder("auth.apikey.cap.rejected")
+                .description("10-active-key cap rejections")
+                .register(meterRegistry);
+        this.tierAssignedCounter = Counter.builder("auth.tier.assigned")
+                .description("Successful tier changes")
+                .register(meterRegistry);
+        this.tierChangeRejectedCounter = Counter.builder("auth.tier.change.rejected")
+                .description("Rejected tier-change attempts (TIER_UNCHANGED, INVALID_TIER, CONCURRENT_MODIFICATION)")
                 .register(meterRegistry);
     }
 
@@ -246,6 +270,30 @@ public class AuthMetrics {
 
     public void recordStatusTransitionRejected() {
         statusTransitionRejectedCounter.increment();
+    }
+
+    public void recordApiKeyCreated() {
+        apiKeyCreatedCounter.increment();
+    }
+
+    public void recordApiKeysListed() {
+        apiKeysListedCounter.increment();
+    }
+
+    public void recordApiKeyRevoked() {
+        apiKeyRevokedCounter.increment();
+    }
+
+    public void recordApiKeyCapRejected() {
+        apiKeyCapRejectedCounter.increment();
+    }
+
+    public void recordTierAssigned() {
+        tierAssignedCounter.increment();
+    }
+
+    public void recordTierChangeRejected() {
+        tierChangeRejectedCounter.increment();
     }
 
     private Counter loginOutcome(String outcome) {

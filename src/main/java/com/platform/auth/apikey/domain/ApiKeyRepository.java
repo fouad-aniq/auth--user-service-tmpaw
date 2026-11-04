@@ -2,6 +2,7 @@ package com.platform.auth.apikey.domain;
 
 import com.platform.auth.user.domain.UserId;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
@@ -13,18 +14,34 @@ import java.util.Optional;
 public interface ApiKeyRepository {
 
     /**
- * Public-prefix lookup used for verification.
- */
- Optional<ApiKey> findByPrefix(ApiKeyPrefix prefix);
+     * Public-prefix lookup used for verification.
+     */
+    Optional<ApiKey> findByPrefix(ApiKeyPrefix prefix);
 
     /**
- * The owner's keys, supporting the at-most-10-active-keys rule in a later
- * ticket.
- */
- List<ApiKey> findByUserId(UserId userId);
+     * Lookup by surrogate identity; used by the revocation use case.
+     */
+    Optional<ApiKey> findById(ApiKeyId id);
 
     /**
- * Persists the aggregate.
- */
- ApiKey save(ApiKey apiKey);
+     * The owner's keys, full list; reserved for the future API-key
+     * authentication ticket.
+     */
+    List<ApiKey> findByUserId(UserId userId);
+
+    /**
+     * Paginated listing scoped to the owner, ordered deterministically.
+     */
+    ApiKeyPageResult findByUserId(UserId userId, int page, int size);
+
+    /**
+     * Counts keys with status ACTIVE whose expiresAt is after the given
+     * instant; enforces the 10-active-key cap.
+     */
+    long countActiveByUserId(UserId userId, Instant at);
+
+    /**
+     * Persists the aggregate.
+     */
+    ApiKey save(ApiKey apiKey);
 }

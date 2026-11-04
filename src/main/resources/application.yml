@@ -49,6 +49,8 @@ spring:
   jackson:
     serialization:
       write-dates-as-timestamps: false
+    deserialization:
+      fail-on-unknown-properties: true
 
 server:
   port: 8081
@@ -106,3 +108,7 @@ auth:
     dev-log-sink-enabled: ${AUTH_PASSWORD_RESET_DEV_LOG_SINK_ENABLED:false}
     per-ip-requests-per-minute: ${AUTH_PASSWORD_RESET_PER_IP_REQUESTS_PER_MINUTE:5}
     per-email-requests-per-minute: ${AUTH_PASSWORD_RESET_PER_EMAIL_REQUESTS_PER_MINUTE:5}
+  api-key:
+    environment: ${AUTH_API_KEY_ENVIRONMENT:live}
+    secret-byte-length: ${AUTH_API_KEY_SECRET_BYTE_LENGTH:32}
+    max-active-keys-per-user: ${AUTH_API_KEY_MAX_ACTIVE_KEYS_PER_USER:10}
