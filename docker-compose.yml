@@ -1,7 +1,9 @@
 # =============================================================================
 # Auth & User Service — full Docker environment
 # Services:
-#   auth-service : Spring Boot application (port 8081)
+#   auth-service : Spring Boot application (container port 8081, published on
+#                  a non-default host port to avoid clashing with neighbouring
+#                  stacks)
 #   postgres     : PostgreSQL 15 — system of record for auth_schema (Flyway)
 #   redis        : Redis 7 — revocation store (jwt:blacklist:*, session:revoked:*,
 #                  refresh:state:*) plus the per-IP/per-email fixed-window
@@ -59,11 +61,19 @@ services:
       VAULT_TOKEN: ${VAULT_TOKEN:-e2e-dev-root-token}
       AUTH_TOKEN_KEY_ID: ${AUTH_TOKEN_KEY_ID:-auth-key-1}
       AUTH_TOKEN_VAULT_PATH: ${AUTH_TOKEN_VAULT_PATH:-secret/data/auth/signing-key}
-      AUTH_JWKS_URI: ${AUTH_JWKS_URI:-http://localhost:8081/.well-known/jwks.json}
+      AUTH_JWKS_URI: ${AUTH_JWKS_URI:-http://localhost:18081/.well-known/jwks.json}
       # Internal surface (/internal/*): X-Internal-Key is validated against the
       # Vault-resolved secret; X-API-Version must be in the supported set.
       AUTH_INTERNAL_KEY_VAULT_PATH: ${AUTH_INTERNAL_KEY_VAULT_PATH:-secret/data/auth/internal-key}
       AUTH_INTERNAL_SUPPORTED_VERSIONS: ${AUTH_INTERNAL_SUPPORTED_VERSIONS:-v1}
+      # API-key lifecycle (auth.api-key.*). The environment segment is
+      # embedded in the public ak_{env}_{8 chars} prefix; the secret byte
+      # length drives the SecureRandom entropy of the generated key; the
+      # per-user cap bounds how many ACTIVE keys one account may hold
+      # (the 11th creation is rejected with API_KEY_LIMIT_REACHED).
+      AUTH_API_KEY_ENVIRONMENT: ${AUTH_API_KEY_ENVIRONMENT:-live}
+      AUTH_API_KEY_SECRET_BYTE_LENGTH: ${AUTH_API_KEY_SECRET_BYTE_LENGTH:-32}
+      AUTH_API_KEY_MAX_ACTIVE_KEYS_PER_USER: ${AUTH_API_KEY_MAX_ACTIVE_KEYS_PER_USER:-10}
       # Password reset (auth.password-reset.*). The token TTL and byte length
       # drive the single-use reset-token issuance; the dev-log-sink toggle
       # guards the stubbed notification channel and MUST remain false in
@@ -77,7 +87,10 @@ services:
       AUTH_PASSWORD_RESET_PER_EMAIL_REQUESTS_PER_MINUTE: ${AUTH_PASSWORD_RESET_PER_EMAIL_REQUESTS_PER_MINUTE:-5}
       JAVA_OPTS: ${JAVA_OPTS:--XX:MaxRAMPercentage=75.0}
     ports:
-      - "${AUTH_SERVICE_HTTP_PORT:-8081}:8081"
+      # Non-default host port: 8081 is frequently taken by neighbouring
+      # development stacks on this machine; the container still serves 8081
+      # internally (server.port in application.yml).
+      - "${AUTH_SERVICE_HTTP_PORT:-18081}:8081"
     depends_on:
       postgres:
         condition: service_healthy
