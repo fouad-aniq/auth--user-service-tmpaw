@@ -60,8 +60,8 @@ import static org.assertj.core.api.Assertions.within;
  * security chain) against real PostgreSQL and Redis (Testcontainers) and
  * verifies the security posture over plain HTTP:</p>
  * <ul>
- *   <li>the public paths — POST /api/auth/register, POST /api/auth/login and
- *       GET /.well-known/jwks.json — are reachable without authentication;</li>
+ *   <li>the public paths — POST /api/v1/auth/register, POST /api/v1/auth/login
+ *       and GET /.well-known/jwks.json — are reachable without authentication;</li>
  *   <li>every other path stays deny-by-default and answers 401 or 403
  *       (for GET and for POST);</li>
  *   <li>a request with a valid, unexpired RS256 token whose kid is published
@@ -88,12 +88,12 @@ import static org.assertj.core.api.Assertions.within;
  *       DELETE /api/v1/users/{userId}/roles/{role} — sit behind the
  *       deny-by-default chain and answer 401 without a token, while the
  *       public register/login/JWKS surface stays open;</li>
- *   <li>the three session-management endpoints — POST /api/auth/refresh,
- *       POST /api/auth/logout and POST /api/auth/logout-all — require a
+ *   <li>the three session-management endpoints — POST /api/v1/auth/refresh,
+ *       POST /api/v1/auth/logout and POST /api/v1/auth/logout-all — require a
  *       valid access token (deny-by-default) and answer 401 with the
  *       consistent RFC 7807 problem response when called without one;</li>
  *   <li>the revocation-aware validation filter rejects blacklisted tokens:
- *       POST /api/auth/logout with a valid access token returns 204, writes
+ *       POST /api/v1/auth/logout with a valid access token returns 204, writes
  *       {@code jwt:blacklist:{jti}} with TTL = exp - now, and the same access
  *       token is rejected with 401 on the next protected request, while a
  *       duplicate logout still returns 204 idempotently;</li>
@@ -112,11 +112,11 @@ import static org.assertj.core.api.Assertions.within;
 @AutoConfigureObservability
 class SecurityConfigIntegrationTest {
 
-    private static final String REGISTRATION_ENDPOINT = "/api/auth/register";
-    private static final String LOGIN_ENDPOINT = "/api/auth/login";
-    private static final String REFRESH_ENDPOINT = "/api/auth/refresh";
-    private static final String LOGOUT_ENDPOINT = "/api/auth/logout";
-    private static final String LOGOUT_ALL_ENDPOINT = "/api/auth/logout-all";
+    private static final String REGISTRATION_ENDPOINT = "/api/v1/auth/register";
+    private static final String LOGIN_ENDPOINT = "/api/v1/auth/login";
+    private static final String REFRESH_ENDPOINT = "/api/v1/auth/refresh";
+    private static final String LOGOUT_ENDPOINT = "/api/v1/auth/logout";
+    private static final String LOGOUT_ALL_ENDPOINT = "/api/v1/auth/logout-all";
     private static final String JWKS_ENDPOINT = "/.well-known/jwks.json";
     private static final String OPS_ENDPOINT = "/actuator/prometheus";
     private static final String INTERNAL_VALIDATE_ENDPOINT = "/internal/auth/validate";
@@ -148,7 +148,7 @@ class SecurityConfigIntegrationTest {
      */
     private static final List<String> PROTECTED_GET_PATHS = List.of(
             "/api/users/me",
-            "/api/auth/refresh",
+            "/api/v1/auth/refresh",
             "/api/users",
             "/internal/auth/validate",
             "/actuator/env",
@@ -161,7 +161,7 @@ class SecurityConfigIntegrationTest {
      */
     private static final List<String> PROTECTED_POST_PATHS = List.of(
             "/api/users/me",
-            "/api/auth/refresh");
+            "/api/v1/auth/refresh");
 
     @Container
     private static final PostgreSQLContainer<?> POSTGRES =
@@ -240,7 +240,7 @@ class SecurityConfigIntegrationTest {
 
     @Test
     void When_Unauthenticated_Request_Hits_Login_Or_Jwks_Then_Access_Is_Permitted_Without_Session() {
-        // ---- public: POST /api/auth/login must be permitted by the filter chain ----
+        // ---- public: POST /api/v1/auth/login must be permitted by the filter chain ----
         // An intentionally invalid payload must reach the MVC validation layer and be
         // answered with a 400 RFC 7807 problem reporting the login endpoint as its
         // instance — proof the security chain let the request through. A filter-chain
@@ -590,7 +590,7 @@ class SecurityConfigIntegrationTest {
 
         String logoutBody = "{\"refreshToken\": \"some-opaque-refresh-token-material\"}";
 
-        // ---- POST /api/auth/logout with a valid access token returns 204 ----
+        // ---- POST /api/v1/auth/logout with a valid access token returns 204 ----
         Instant justBeforeLogout = Instant.now();
         ResponseEntity<String> logout = postWithBearer(LOGOUT_ENDPOINT, compactToken, logoutBody);
         assertThat(logout.getStatusCode())

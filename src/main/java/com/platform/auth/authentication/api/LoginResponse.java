@@ -3,7 +3,7 @@ package com.platform.auth.authentication.api;
 import com.platform.auth.authentication.application.AuthenticationResult;
 
 /**
- * 200 OK token-pair contract returned by POST /api/auth/login. The expiry
+ * 200 OK token-pair contract returned by POST /api/v1/auth/login. The expiry
  * metadata is fixed by the platform token contract: {@code expiresIn} is
  * exactly 900 seconds (15 minutes) and {@code refreshExpiresIn} is exactly
  * 604800 seconds (7 days).

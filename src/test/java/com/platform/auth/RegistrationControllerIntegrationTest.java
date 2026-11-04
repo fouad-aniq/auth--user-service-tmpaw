@@ -31,7 +31,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * End-to-end integration test for POST /api/auth/register against real
+ * End-to-end integration test for POST /api/v1/auth/register against real
  * PostgreSQL (Testcontainers) — the full registration journey.
  *
  * <p>Boots the complete application (web server, JPA, Flyway migrations,
@@ -45,7 +45,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class RegistrationControllerIntegrationTest {
 
-    private static final String REGISTER_ENDPOINT = "/api/auth/register";
+    private static final String REGISTER_ENDPOINT = "/api/v1/auth/register";
 
     @Container
     private static final PostgreSQLContainer<?> POSTGRES =

@@ -31,10 +31,22 @@ import java.util.List;
  * Stateless Spring Security configuration for the Auth &amp; User Service.
  *
  * <p>Deny-by-default posture: only the public authentication surface is
- * reachable without authentication — POST /api/auth/register, POST
- * /api/auth/login, GET /.well-known/jwks.json, the actuator health probes, and
- * the two public password-reset paths. Every other endpoint requires explicit
- * authentication. No server-side session is ever created.</p>
+ * reachable without authentication — POST /api/v1/auth/register, POST
+ * /api/v1/auth/login, POST /api/v1/auth/refresh, GET /.well-known/jwks.json,
+ * the actuator health probes, and the two public password-reset paths. Every
+ * other endpoint requires explicit authentication. No server-side session is
+ * ever created.</p>
+ *
+ * <p>POST /api/v1/auth/logout and POST /api/v1/auth/logout-all require a valid
+ * access token (authenticated).</p>
+ *
+ * <p>While the deprecation window is open
+ * ({@code auth.deprecated-paths.enabled=true}) the five legacy /api/auth/*
+ * paths are additionally opened permitAll so the deprecation alias controller
+ * can answer with 308 Permanent Redirect + Deprecation/Sunset/Link headers.
+ * The aliases run no business logic, issue no tokens, and touch no data, so the
+ * temporary opening is safe and disappears entirely once the window closes (the
+ * old paths then return 404 under deny-by-default).</p>
  *
  * <p>Method security is enabled so {@code @PreAuthorize('hasAuthority(...)')}
  * enforces fine-grained permissions before business logic on the identity
@@ -54,8 +66,9 @@ import java.util.List;
 @EnableMethodSecurity
 public class SecurityConfig {
 
-    private static final String REGISTRATION_ENDPOINT = "/api/auth/register";
-    private static final String LOGIN_ENDPOINT = "/api/auth/login";
+    private static final String REGISTRATION_ENDPOINT = "/api/v1/auth/register";
+    private static final String LOGIN_ENDPOINT = "/api/v1/auth/login";
+    private static final String REFRESH_ENDPOINT = "/api/v1/auth/refresh";
     private static final String JWKS_ENDPOINT = "/.well-known/jwks.json";
     private static final String PASSWORD_RESET_REQUEST_ENDPOINT = "/api/v1/auth/password-reset/request";
     private static final String PASSWORD_RESET_CONFIRM_ENDPOINT = "/api/v1/auth/password-reset/confirm";
@@ -63,6 +76,12 @@ public class SecurityConfig {
     private static final String ACTUATOR_ENDPOINTS = "/actuator/**";
     private static final String INTERNAL_PATH_PATTERN = "/internal/**";
     private static final String ADMIN_ROLE = "ADMIN";
+
+    private static final String LEGACY_LOGIN_ENDPOINT = "/api/auth/login";
+    private static final String LEGACY_REGISTER_ENDPOINT = "/api/auth/register";
+    private static final String LEGACY_REFRESH_ENDPOINT = "/api/auth/refresh";
+    private static final String LEGACY_LOGOUT_ENDPOINT = "/api/auth/logout";
+    private static final String LEGACY_LOGOUT_ALL_ENDPOINT = "/api/auth/logout-all";
 
     private final List<String> corsAllowedOrigins;
     private final JwtVerifier jwtVerifier;
@@ -73,6 +92,7 @@ public class SecurityConfig {
     private final ApiVersionFilter apiVersionFilter;
     private final PasswordResetRateLimitFilter passwordResetRateLimitFilter;
     private final PermissionResolver permissionResolver;
+    private final DeprecatedAuthPathsProperties deprecatedAuthPathsProperties;
 
     public SecurityConfig(
             @Value("${auth.cors.allowed-origins:http://localhost:3000,http://localhost:4200}")
@@ -84,7 +104,8 @@ public class SecurityConfig {
             InternalServiceIdentityFilter internalServiceIdentityFilter,
             ApiVersionFilter apiVersionFilter,
             PasswordResetRateLimitFilter passwordResetRateLimitFilter,
-            PermissionResolver permissionResolver) {
+            PermissionResolver permissionResolver,
+            DeprecatedAuthPathsProperties deprecatedAuthPathsProperties) {
         this.corsAllowedOrigins = List.copyOf(corsAllowedOrigins);
         this.jwtVerifier = jwtVerifier;
         this.authMetrics = authMetrics;
@@ -94,6 +115,7 @@ public class SecurityConfig {
         this.apiVersionFilter = apiVersionFilter;
         this.passwordResetRateLimitFilter = passwordResetRateLimitFilter;
         this.permissionResolver = permissionResolver;
+        this.deprecatedAuthPathsProperties = deprecatedAuthPathsProperties;
     }
 
     @Bean
@@ -111,16 +133,25 @@ public class SecurityConfig {
                 .exceptionHandling(ex -> ex
                         .authenticationEntryPoint(restAuthenticationEntryPoint)
                         .accessDeniedHandler(restAccessDeniedHandler))
-                .authorizeHttpRequests(auth -> auth
-                        .requestMatchers(HttpMethod.POST, REGISTRATION_ENDPOINT).permitAll()
-                        .requestMatchers(HttpMethod.POST, LOGIN_ENDPOINT).permitAll()
-                        .requestMatchers(HttpMethod.GET, JWKS_ENDPOINT).permitAll()
-                        .requestMatchers(HttpMethod.POST, PASSWORD_RESET_REQUEST_ENDPOINT).permitAll()
-                        .requestMatchers(HttpMethod.POST, PASSWORD_RESET_CONFIRM_ENDPOINT).permitAll()
-                        .requestMatchers(ACTUATOR_HEALTH_ENDPOINTS).permitAll()
-                        .requestMatchers(ACTUATOR_ENDPOINTS).hasRole(ADMIN_ROLE)
-                        .requestMatchers(INTERNAL_PATH_PATTERN).authenticated()
-                        .anyRequest().authenticated())
+                .authorizeHttpRequests(auth -> {
+                    auth.requestMatchers(HttpMethod.POST, REGISTRATION_ENDPOINT).permitAll();
+                    auth.requestMatchers(HttpMethod.POST, LOGIN_ENDPOINT).permitAll();
+                    auth.requestMatchers(HttpMethod.POST, REFRESH_ENDPOINT).permitAll();
+                    auth.requestMatchers(HttpMethod.GET, JWKS_ENDPOINT).permitAll();
+                    auth.requestMatchers(HttpMethod.POST, PASSWORD_RESET_REQUEST_ENDPOINT).permitAll();
+                    auth.requestMatchers(HttpMethod.POST, PASSWORD_RESET_CONFIRM_ENDPOINT).permitAll();
+                    auth.requestMatchers(ACTUATOR_HEALTH_ENDPOINTS).permitAll();
+                    if (deprecatedAuthPathsProperties.isEnabled()) {
+                        auth.requestMatchers(HttpMethod.POST, LEGACY_LOGIN_ENDPOINT).permitAll();
+                        auth.requestMatchers(HttpMethod.POST, LEGACY_REGISTER_ENDPOINT).permitAll();
+                        auth.requestMatchers(HttpMethod.POST, LEGACY_REFRESH_ENDPOINT).permitAll();
+                        auth.requestMatchers(HttpMethod.POST, LEGACY_LOGOUT_ENDPOINT).permitAll();
+                        auth.requestMatchers(HttpMethod.POST, LEGACY_LOGOUT_ALL_ENDPOINT).permitAll();
+                    }
+                    auth.requestMatchers(ACTUATOR_ENDPOINTS).hasRole(ADMIN_ROLE);
+                    auth.requestMatchers(INTERNAL_PATH_PATTERN).authenticated();
+                    auth.anyRequest().authenticated();
+                })
                 .addFilterBefore(internalServiceIdentityFilter, UsernamePasswordAuthenticationFilter.class)
                 .addFilterBefore(apiVersionFilter, UsernamePasswordAuthenticationFilter.class)
                 .addFilterBefore(jwtAuthenticationFilter, UsernamePasswordAuthenticationFilter.class);

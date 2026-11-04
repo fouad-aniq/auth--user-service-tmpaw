@@ -18,9 +18,12 @@ import org.springframework.web.bind.annotation.RestController;
  * <p>Contains no business logic: it binds and Bean-Validates the inbound
  * payload, converts it into the application-layer command, delegates to the
  * {@link RegisterUser} use case, and maps the result to the HTTP contract.</p>
+ *
+ * <p>The endpoint is versioned under /api/v1 per the platform blueprint:
+ * POST /api/v1/auth/register.</p>
  */
 @RestController
-@RequestMapping("/api/auth")
+@RequestMapping("/api/v1/auth")
 public class RegistrationController {
 
     private final RegisterUser registerUser;

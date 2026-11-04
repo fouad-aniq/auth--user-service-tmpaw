@@ -92,8 +92,8 @@ class PasswordResetControllerIntegrationTest {
 
     private static final String RESET_REQUEST_ENDPOINT = "/api/v1/auth/password-reset/request";
     private static final String RESET_CONFIRM_ENDPOINT = "/api/v1/auth/password-reset/confirm";
-    private static final String LOGIN_ENDPOINT = "/api/auth/login";
-    private static final String REFRESH_ENDPOINT = "/api/auth/refresh";
+    private static final String LOGIN_ENDPOINT = "/api/v1/auth/login";
+    private static final String REFRESH_ENDPOINT = "/api/v1/auth/refresh";
 
     /** A real JWT-protected endpoint used to prove the filter's verdict on an access token. */
     private static final String PROTECTED_ME_ENDPOINT = "/api/v1/auth/me";
@@ -695,7 +695,7 @@ class PasswordResetControllerIntegrationTest {
     }
 
     /**
-     * POST /api/auth/refresh with an authenticated bearer token and the
+     * POST /api/v1/auth/refresh with an authenticated bearer token and the
      * presented opaque refresh token.
      */
     private ResponseEntity<String> refresh(String accessToken, String refreshToken) {

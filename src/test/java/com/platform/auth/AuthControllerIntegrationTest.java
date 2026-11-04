@@ -60,14 +60,14 @@ import static org.assertj.core.api.Assertions.within;
  * security chain, Redis revocation store) and verifies real observable
  * behaviour over HTTP and in the backing stores:</p>
  * <ul>
- *   <li>POST /api/auth/login — Argon2id credential verification, RS256
+ *   <li>POST /api/v1/auth/login — Argon2id credential verification, RS256
  *       access-token issuance with the platform claim contract (sub, roles,
  *       tier, iat, exp, jti) verifiable against the published JWKS, opaque
  *       refresh-token issuance with hash-only persistence in
  *       {@code auth_schema.refresh_tokens}, and the failed-attempt lockout
  *       policy (5 consecutive failures lock the account for 15 minutes and
  *       the next correct-password login answers 423 ACCOUNT_LOCKED);</li>
- *   <li>POST /api/auth/refresh — single-use rotation: a valid refresh token
+ *   <li>POST /api/v1/auth/refresh — single-use rotation: a valid refresh token
  *       is exchanged for a new token pair in the SAME session family, the
  *       presented token is marked used in PostgreSQL and in
  *       {@code refresh:state:{hash}} in Redis, and a subsequent refresh with
@@ -77,7 +77,7 @@ import static org.assertj.core.api.Assertions.within;
  *       blacklisted in Redis and rejected by the validation filter, and the
  *       response is the same generic 401 INVALID_REFRESH_TOKEN problem as any
  *       other invalid token (replay detection is silent);</li>
- *   <li>POST /api/auth/logout-all — 204, bulk-revocation of every refresh
+ *   <li>POST /api/v1/auth/logout-all — 204, bulk-revocation of every refresh
  *       token for the account in PostgreSQL, the
  *       {@code session:revoked:{userId}} marker in Redis with the 15-minute
  *       max access-token lifetime TTL, rejection of pre-logout access tokens
@@ -95,9 +95,9 @@ import static org.assertj.core.api.Assertions.within;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class AuthControllerIntegrationTest {
 
-    private static final String LOGIN_ENDPOINT = "/api/auth/login";
-    private static final String REFRESH_ENDPOINT = "/api/auth/refresh";
-    private static final String LOGOUT_ALL_ENDPOINT = "/api/auth/logout-all";
+    private static final String LOGIN_ENDPOINT = "/api/v1/auth/login";
+    private static final String REFRESH_ENDPOINT = "/api/v1/auth/refresh";
+    private static final String LOGOUT_ALL_ENDPOINT = "/api/v1/auth/logout-all";
     private static final String JWKS_ENDPOINT = "/.well-known/jwks.json";
     private static final String PROTECTED_WHOAMI_ENDPOINT = "/api/users/me";
     private static final String USERS_ENDPOINT = "/api/v1/users";
@@ -456,7 +456,7 @@ class AuthControllerIntegrationTest {
                 .as("the login must have persisted the refresh token with its session family")
                 .isNotNull();
 
-        // ---- POST /api/auth/refresh with the valid refresh token: 200 with the new pair ----
+        // ---- POST /api/v1/auth/refresh with the valid refresh token: 200 with the new pair ----
         ResponseEntity<String> refreshResponse = refresh(loginAccessToken, originalRefreshToken);
 
         assertThat(refreshResponse.getStatusCode())
@@ -686,10 +686,10 @@ class AuthControllerIntegrationTest {
                 .as("no user-level revocation marker may exist before logout-all")
                 .isFalse();
 
-        // ---- POST /api/auth/logout-all with a valid access token returns 204 ----
+        // ---- POST /api/v1/auth/logout-all with a valid access token returns 204 ----
         ResponseEntity<String> logoutAllResponse = logoutAll(deviceTwoAccessToken);
         assertThat(logoutAllResponse.getStatusCode())
-                .as("POST /api/auth/logout-all with a valid access token must return 204 No Content")
+                .as("POST /api/v1/auth/logout-all with a valid access token must return 204 No Content")
                 .isEqualTo(HttpStatus.NO_CONTENT);
         assertThat(logoutAllResponse.getBody())
                 .as("the 204 logout-all response must not carry a body")
@@ -878,7 +878,7 @@ class AuthControllerIntegrationTest {
     }
 
     /**
-     * POST /api/auth/refresh with an authenticated bearer token and the
+     * POST /api/v1/auth/refresh with an authenticated bearer token and the
      * presented opaque refresh token — the shape used by every rotation,
      * replay, and post-logout call.
      */
@@ -906,7 +906,7 @@ class AuthControllerIntegrationTest {
     }
 
     /**
-     * POST /api/auth/logout-all with an authenticated bearer token (no body).
+     * POST /api/v1/auth/logout-all with an authenticated bearer token (no body).
      */
     private ResponseEntity<String> logoutAll(String accessToken) {
         HttpHeaders headers = new HttpHeaders();
