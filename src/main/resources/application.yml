@@ -53,7 +53,7 @@ spring:
       fail-on-unknown-properties: true
 
 server:
-  port: 8081
+  port: ${SERVER_PORT:8081}
 
 management:
   endpoints:
@@ -112,3 +112,11 @@ auth:
     environment: ${AUTH_API_KEY_ENVIRONMENT:live}
     secret-byte-length: ${AUTH_API_KEY_SECRET_BYTE_LENGTH:32}
     max-active-keys-per-user: ${AUTH_API_KEY_MAX_ACTIVE_KEYS_PER_USER:10}
+  deprecated-paths:
+    # Temporary deprecation window for the legacy unversioned /api/auth/*
+    # authentication paths. While enabled, the old paths answer with 308
+    # Permanent Redirect + Deprecation/Sunset/Link headers pointing at the
+    # canonical /api/v1/auth/* mappings. Flip to false after one release cycle
+    # so the old paths return 404 under deny-by-default.
+    enabled: ${AUTH_DEPRECATED_PATHS_ENABLED:true}
+    sunset: ${AUTH_DEPRECATED_PATHS_SUNSET:Wed, 31 Dec 2025 23:59:59 GMT}

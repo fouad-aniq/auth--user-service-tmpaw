@@ -3,7 +3,7 @@ package com.platform.auth.authentication.api;
 import com.platform.auth.authentication.application.RefreshSessionResult;
 
 /**
- * 200 OK rotated token-pair contract returned by POST /api/auth/refresh. The
+ * 200 OK rotated token-pair contract returned by POST /api/v1/auth/refresh. The
  * new access token carries the user's CURRENT roles and tier; the new refresh
  * token is returned exactly once and the presented token is consumed.
  */

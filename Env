@@ -1,0 +1,61 @@
+# Auth & User Service — environment variables
+# Template for local (non-Docker) runs: export these in your shell, e.g.
+#   set -a; . ./Env; set +a
+# The .env file in this directory is the Docker Compose environment; do not
+# overwrite it with this template.
+
+# ---- Server ----
+SERVER_PORT=8081
+
+# ---- PostgreSQL ----
+DB_URL=jdbc:postgresql://localhost:5432/authdb
+DB_USERNAME=auth
+DB_PASSWORD=auth
+
+# ---- Redis (JWT blacklist / session revocation / refresh state) ----
+REDIS_HOST=localhost
+REDIS_PORT=6379
+SPRING_DATA_REDIS_TIMEOUT=2s
+SPRING_DATA_REDIS_CONNECT_TIMEOUT=2s
+
+# ---- Vault (RSA signing key + internal service key) ----
+VAULT_ENABLED=false
+VAULT_URI=https://vault:8200
+VAULT_AUTH=token
+VAULT_TOKEN=
+VAULT_APPROLE_ROLE_ID=
+VAULT_APPROLE_SECRET_ID=
+VAULT_KUBERNETES_ROLE=
+VAULT_KUBERNETES_TOKEN_FILE=
+
+# ---- Token / JWKS ----
+AUTH_TOKEN_KEY_ID=auth-key-1
+AUTH_TOKEN_VAULT_PATH=secret/data/auth/signing-key
+AUTH_JWKS_URI=http://localhost:8081/.well-known/jwks.json
+
+# ---- Internal service surface ----
+AUTH_INTERNAL_KEY_VAULT_PATH=secret/data/auth/internal-key
+AUTH_INTERNAL_SUPPORTED_VERSIONS=v1
+
+# ---- CORS ----
+CORS_ALLOWED_ORIGINS=http://localhost:3000,http://localhost:4200
+
+# ---- Password reset ----
+AUTH_PASSWORD_RESET_TOKEN_TTL=PT30M
+AUTH_PASSWORD_RESET_TOKEN_BYTE_LENGTH=32
+AUTH_PASSWORD_RESET_DEV_LOG_SINK_ENABLED=false
+AUTH_PASSWORD_RESET_PER_IP_REQUESTS_PER_MINUTE=5
+AUTH_PASSWORD_RESET_PER_EMAIL_REQUESTS_PER_MINUTE=5
+
+# ---- API keys ----
+AUTH_API_KEY_ENVIRONMENT=live
+AUTH_API_KEY_SECRET_BYTE_LENGTH=32
+AUTH_API_KEY_MAX_ACTIVE_KEYS_PER_USER=10
+
+# ---- Deprecated /api/auth/* paths (one-release-cycle deprecation window) ----
+# While enabled, the legacy unversioned /api/auth/* paths answer with 308
+# Permanent Redirect + Deprecation/Sunset/Link headers pointing at the
+# canonical /api/v1/auth/* mappings. Flip to false after one release cycle so
+# the old paths return 404 under deny-by-default.
+AUTH_DEPRECATED_PATHS_ENABLED=true
+AUTH_DEPRECATED_PATHS_SUNSET=Wed, 31 Dec 2025 23:59:59 GMT

@@ -3,6 +3,7 @@ package com.platform.auth.authentication.api;
 import com.platform.auth.authentication.application.AuthenticateUser;
 import com.platform.auth.authentication.application.AuthenticateUserCommand;
 import com.platform.auth.authentication.application.AuthenticationResult;
+import com.platform.auth.authentication.application.InvalidRefreshTokenException;
 import com.platform.auth.authentication.application.LogoutAllCommand;
 import com.platform.auth.authentication.application.LogoutCommand;
 import com.platform.auth.authentication.application.RefreshSession;
@@ -24,15 +25,18 @@ import org.springframework.web.bind.annotation.RestController;
  * the application use cases, and returns the appropriate status codes. No
  * business logic lives in the controller.
  *
+ * <p>All public auth endpoints are versioned under /api/v1 per the platform
+ * blueprint:</p>
+ *
  * <ul>
- *   <li>POST /api/auth/login — 200 with the token pair</li>
- *   <li>POST /api/auth/refresh — 200 with the rotated token pair</li>
- *   <li>POST /api/auth/logout — 204 No Content (idempotent)</li>
- *   <li>POST /api/auth/logout-all — 204 No Content (idempotent)</li>
+ *   <li>POST /api/v1/auth/login — 200 with the token pair</li>
+ *   <li>POST /api/v1/auth/refresh — 200 with the rotated token pair</li>
+ *   <li>POST /api/v1/auth/logout — 204 No Content (idempotent)</li>
+ *   <li>POST /api/v1/auth/logout-all — 204 No Content (idempotent)</li>
  * </ul>
  */
 @RestController
-@RequestMapping("/api/auth")
+@RequestMapping("/api/v1/auth")
 public class AuthController {
 
     private final AuthenticateUser authenticateUser;
@@ -62,6 +66,9 @@ public class AuthController {
     @PostMapping("/refresh")
     public ResponseEntity<RefreshResponse> refresh(@Valid @RequestBody RefreshRequest request,
                                                    @AuthenticationPrincipal AuthenticatedPrincipal principal) {
+        if (principal == null) {
+            throw new InvalidRefreshTokenException();
+        }
         RefreshSessionCommand command = RefreshSessionCommand.of(
                 request.getRefreshToken(), principal.userId());
         RefreshSessionResult result = refreshSession.refresh(command);

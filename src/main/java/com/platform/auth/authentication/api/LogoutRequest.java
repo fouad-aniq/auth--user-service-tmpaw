@@ -3,7 +3,7 @@ package com.platform.auth.authentication.api;
 import jakarta.validation.constraints.NotBlank;
 
 /**
- * Request body for POST /api/auth/logout. The refresh token (or its session
+ * Request body for POST /api/v1/auth/logout. The refresh token (or its session
  * family) is revoked; it is never logged.
  */
 public class LogoutRequest {

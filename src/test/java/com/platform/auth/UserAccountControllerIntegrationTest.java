@@ -102,8 +102,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 class UserAccountControllerIntegrationTest {
 
     private static final String USERS_ENDPOINT = "/api/v1/users";
-    private static final String LOGIN_ENDPOINT = "/api/auth/login";
-    private static final String REFRESH_ENDPOINT = "/api/auth/refresh";
+    private static final String LOGIN_ENDPOINT = "/api/v1/auth/login";
+    private static final String REFRESH_ENDPOINT = "/api/v1/auth/refresh";
     private static final String WHOAMI_ENDPOINT = "/api/v1/auth/me";
 
     /** Redis key prefix of the user-level session-revocation marker. */
@@ -880,7 +880,7 @@ class UserAccountControllerIntegrationTest {
     }
 
     /**
-     * POST /api/auth/refresh with an authenticated bearer token and the
+     * POST /api/v1/auth/refresh with an authenticated bearer token and the
      * presented opaque refresh token.
      */
     private ResponseEntity<String> refresh(String accessToken, String refreshToken) {

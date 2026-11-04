@@ -45,8 +45,8 @@ public class GlobalExceptionHandler {
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
 
     private static final String PASSWORD_FIELD = "password";
-    private static final String LOGIN_ENDPOINT = "/api/auth/login";
-    private static final String REGISTRATION_ENDPOINT = "/api/auth/register";
+    private static final String LOGIN_ENDPOINT = "/api/v1/auth/login";
+    private static final String REGISTRATION_ENDPOINT = "/api/v1/auth/register";
 
     private final AuthMetrics authMetrics;
 
