@@ -3,6 +3,7 @@ package com.platform.auth.authentication.api;
 import com.platform.auth.authentication.application.AuthenticateUser;
 import com.platform.auth.authentication.application.AuthenticateUserCommand;
 import com.platform.auth.authentication.application.AuthenticationResult;
+import com.platform.auth.authentication.application.InvalidRefreshTokenException;
 import com.platform.auth.authentication.application.LogoutAllCommand;
 import com.platform.auth.authentication.application.LogoutCommand;
 import com.platform.auth.authentication.application.RefreshSession;
@@ -65,6 +66,9 @@ public class AuthController {
     @PostMapping("/refresh")
     public ResponseEntity<RefreshResponse> refresh(@Valid @RequestBody RefreshRequest request,
                                                    @AuthenticationPrincipal AuthenticatedPrincipal principal) {
+        if (principal == null) {
+            throw new InvalidRefreshTokenException();
+        }
         RefreshSessionCommand command = RefreshSessionCommand.of(
                 request.getRefreshToken(), principal.userId());
         RefreshSessionResult result = refreshSession.refresh(command);

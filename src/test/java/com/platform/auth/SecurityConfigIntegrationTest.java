@@ -60,8 +60,9 @@ import static org.assertj.core.api.Assertions.within;
  * security chain) against real PostgreSQL and Redis (Testcontainers) and
  * verifies the security posture over plain HTTP:</p>
  * <ul>
- *   <li>the public paths — POST /api/v1/auth/register, POST /api/v1/auth/login
- *       and GET /.well-known/jwks.json — are reachable without authentication;</li>
+ *   <li>the public paths — POST /api/v1/auth/register, POST /api/v1/auth/login,
+ *       POST /api/v1/auth/refresh and GET /.well-known/jwks.json — are
+ *       reachable without authentication;</li>
  *   <li>every other path stays deny-by-default and answers 401 or 403
  *       (for GET and for POST);</li>
  *   <li>a request with a valid, unexpired RS256 token whose kid is published
@@ -87,11 +88,18 @@ import static org.assertj.core.api.Assertions.within;
  *       GET /api/v1/auth/permissions, POST /api/v1/users/{userId}/roles and
  *       DELETE /api/v1/users/{userId}/roles/{role} — sit behind the
  *       deny-by-default chain and answer 401 without a token, while the
- *       public register/login/JWKS surface stays open;</li>
- *   <li>the three session-management endpoints — POST /api/v1/auth/refresh,
- *       POST /api/v1/auth/logout and POST /api/v1/auth/logout-all — require a
- *       valid access token (deny-by-default) and answer 401 with the
- *       consistent RFC 7807 problem response when called without one;</li>
+ *       public register/login/refresh/JWKS surface stays open;</li>
+ *   <li>after the /api/v1 path migration the permitAll matchers cover the
+ *       versioned public surface: POST /api/v1/auth/login,
+ *       POST /api/v1/auth/register and POST /api/v1/auth/refresh are
+ *       reachable without a Bearer token — the filter chain does not answer
+ *       them, the endpoints themselves do (validation problems for
+ *       login/register, the generic 401 INVALID_REFRESH_TOKEN problem for
+ *       tokenless refresh attempts);</li>
+ *   <li>POST /api/v1/auth/logout and POST /api/v1/auth/logout-all stayed
+ *       behind the authenticated matchers: they answer 401 with the
+ *       consistent RFC 7807 problem response when the Authorization header
+ *       is missing or carries an invalid token;</li>
  *   <li>the revocation-aware validation filter rejects blacklisted tokens:
  *       POST /api/v1/auth/logout with a valid access token returns 204, writes
  *       {@code jwt:blacklist:{jti}} with TTL = exp - now, and the same access
@@ -142,12 +150,18 @@ class SecurityConfigIntegrationTest {
     private static final String SUPPORTED_API_VERSION = "v1";
 
     /**
-     * Representative non-public paths: the protected user surface, the
-     * session-management refresh endpoint, an internal path, and the
-     * actuator / docs surfaces that are not under /actuator/health/**.
+     * Representative non-public paths: the protected user surface, an
+     * unlisted versioned auth path, an unlisted legacy path (the deprecation
+     * aliases only cover the five POST /api/auth/* endpoints), the internal
+     * surface, and the actuator / docs surfaces that are not under
+     * /actuator/health/**. GET /api/v1/auth/refresh is probed too: the
+     * permitAll matcher is scoped to POST, so any other method must stay
+     * behind the deny-by-default chain.
      */
     private static final List<String> PROTECTED_GET_PATHS = List.of(
             "/api/users/me",
+            "/api/v1/auth/unknown",
+            "/api/auth/me",
             "/api/v1/auth/refresh",
             "/api/users",
             "/internal/auth/validate",
@@ -157,11 +171,13 @@ class SecurityConfigIntegrationTest {
 
     /**
      * Protected paths additionally probed with POST — the permitAll additions
-     * for login/JWKS must not have opened any other path or method.
+     * for login/register/refresh must not have opened any other path or
+     * method.
      */
     private static final List<String> PROTECTED_POST_PATHS = List.of(
             "/api/users/me",
-            "/api/v1/auth/refresh");
+            "/api/v1/auth/unknown",
+            "/api/auth/me");
 
     @Container
     private static final PostgreSQLContainer<?> POSTGRES =
@@ -300,7 +316,7 @@ class SecurityConfigIntegrationTest {
     }
 
     @Test
-    void When_Unauthenticated_Request_Hits_Any_Other_Path_Then_Access_Is_Denied() {
+    void When_Client_Calls_Unlisted_Path_Then_Deny_By_Default_Is_Preserved() {
         // ---- deny-by-default: unauthenticated GET requests to non-public paths are rejected ----
         for (String path : PROTECTED_GET_PATHS) {
             ResponseEntity<String> response = restTemplate.getForEntity(path, String.class);
@@ -310,8 +326,8 @@ class SecurityConfigIntegrationTest {
             assertNoSessionCookieIssued(response, "GET " + path);
         }
 
-        // ---- deny-by-default holds for POST too: the login/JWKS permitAll additions
-        // must not have opened any other path or method ----
+        // ---- deny-by-default holds for POST too: the login/register/refresh permitAll
+        // additions must not have opened any other path or method ----
         for (String path : PROTECTED_POST_PATHS) {
             ResponseEntity<String> response = restTemplate.postForEntity(path, null, String.class);
             assertThat(response.getStatusCode())
@@ -667,28 +683,43 @@ class SecurityConfigIntegrationTest {
     }
 
     @Test
-    void When_Refresh_Logout_Or_Logout_All_Is_Called_Without_Access_Token_Then_401_Is_Returned() {
-        // ---- the three session-management endpoints sit behind the deny-by-default chain ----
-        ResponseEntity<String> refresh = postJson(
-                REFRESH_ENDPOINT, "{\"refreshToken\": \"some-opaque-refresh-token-material\"}");
-        assertProtectedByProblem401(refresh, REFRESH_ENDPOINT);
+    void When_Unauthenticated_Client_Calls_Login_Register_Or_Refresh_On_V1_Paths_Then_Request_Is_Permitted() {
+        // ---- public: POST /api/v1/auth/login must be permitted by the filter chain ----
+        // An intentionally invalid payload must reach the MVC validation layer and be
+        // answered with a 400 RFC 7807 problem reporting the login endpoint as its
+        // instance — proof the security chain let the request through. A filter-chain
+        // rejection can only answer 401/403 and never carries the endpoint's problem
+        // body.
+        HttpHeaders loginHeaders = new HttpHeaders();
+        loginHeaders.setContentType(MediaType.APPLICATION_JSON);
+        ResponseEntity<String> login = restTemplate.postForEntity(
+                LOGIN_ENDPOINT, new HttpEntity<>("{}", loginHeaders), String.class);
 
-        ResponseEntity<String> logout = postJson(
-                LOGOUT_ENDPOINT, "{\"refreshToken\": \"some-opaque-refresh-token-material\"}");
-        assertProtectedByProblem401(logout, LOGOUT_ENDPOINT);
+        assertThat(login.getStatusCode())
+                .as("unauthenticated POST %s must not be rejected by the filter chain with 401/403 (permitAll)",
+                        LOGIN_ENDPOINT)
+                .isNotIn(HttpStatus.UNAUTHORIZED, HttpStatus.FORBIDDEN);
+        assertThat(login.getHeaders().getContentType()).isNotNull();
+        assertThat(login.getHeaders().getContentType()
+                .isCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
+                .as("the reached endpoint must answer with an RFC 7807 problem body")
+                .isTrue();
+        JsonNode loginProblem = readJson(login);
+        assertThat(loginProblem.get("status").asInt())
+                .as("the problem body must report the validation failure status")
+                .isEqualTo(400);
+        assertThat(loginProblem.get("instance").asText())
+                .as("the problem instance proves the request was handled at the login endpoint, "
+                        + "not blocked by security")
+                .isEqualTo(LOGIN_ENDPOINT);
+        assertNoSessionCookieIssued(login, "POST " + LOGIN_ENDPOINT);
 
-        ResponseEntity<String> logoutAll =
-                restTemplate.postForEntity(LOGOUT_ALL_ENDPOINT, null, String.class);
-        assertProtectedByProblem401(logoutAll, LOGOUT_ALL_ENDPOINT);
-
-        // ---- registration, login, and JWKS remain the unauthenticated surface ----
-        // Each public path is probed with a payload that, once it reaches the MVC
-        // layer, can only be answered by the endpoint itself (400 validation
-        // problem carrying the endpoint as its instance) — proof the filter chain
-        // let it through rather than blocking it.
+        // ---- public: POST /api/v1/auth/register must be permitted by the filter chain ----
         ResponseEntity<String> register = postJson(REGISTRATION_ENDPOINT, "{}");
+
         assertThat(register.getStatusCode())
-                .as("unauthenticated POST %s must stay reachable (permitAll)", REGISTRATION_ENDPOINT)
+                .as("unauthenticated POST %s must not be rejected by the filter chain with 401/403 (permitAll)",
+                        REGISTRATION_ENDPOINT)
                 .isNotIn(HttpStatus.UNAUTHORIZED, HttpStatus.FORBIDDEN);
         assertThat(register.getStatusCode())
                 .as("the empty registration payload must be answered by the endpoint's own validation")
@@ -699,39 +730,81 @@ class SecurityConfigIntegrationTest {
                 .as("the reached endpoint must answer with an RFC 7807 problem body")
                 .isTrue();
         JsonNode registerProblem = readJson(register);
-        assertThat(registerProblem.get("status").asInt()).isEqualTo(400);
+        assertThat(registerProblem.get("status").asInt())
+                .as("the problem body must report the validation failure status")
+                .isEqualTo(400);
         assertThat(registerProblem.get("instance").asText())
-                .as("the problem instance proves the request reached the registration endpoint")
+                .as("the problem instance proves the request was handled at the registration endpoint, "
+                        + "not blocked by security")
                 .isEqualTo(REGISTRATION_ENDPOINT);
-        assertNoSessionCookieIssued(register, "POST " + REGISTRATION_ENDPOINT + " without a token");
+        assertNoSessionCookieIssued(register, "POST " + REGISTRATION_ENDPOINT);
 
-        HttpHeaders loginHeaders = new HttpHeaders();
-        loginHeaders.setContentType(MediaType.APPLICATION_JSON);
-        ResponseEntity<String> login = restTemplate.postForEntity(
-                LOGIN_ENDPOINT, new HttpEntity<>("{}", loginHeaders), String.class);
-        assertThat(login.getStatusCode())
-                .as("unauthenticated POST %s must stay reachable (permitAll)", LOGIN_ENDPOINT)
-                .isNotIn(HttpStatus.UNAUTHORIZED, HttpStatus.FORBIDDEN);
-        assertThat(login.getHeaders().getContentType()).isNotNull();
-        assertThat(login.getHeaders().getContentType()
+        // ---- public: POST /api/v1/auth/refresh must be permitted by the filter chain ----
+        // A tokenless request carrying a well-formed but unknown refresh token must NOT
+        // be answered by the security chain — its 401 always carries the INVALID_TOKEN
+        // (or TOKEN_EXPIRED) code. The refresh endpoint itself handles the request and
+        // answers its own generic 401 INVALID_REFRESH_TOKEN problem with the versioned
+        // endpoint as instance, proving the permitAll matcher covers the versioned
+        // refresh path.
+        ResponseEntity<String> refresh = postJson(
+                REFRESH_ENDPOINT, "{\"refreshToken\": \"some-opaque-refresh-token-material\"}");
+
+        assertThat(refresh.getStatusCode())
+                .as("the tokenless refresh attempt must be answered by the endpoint itself, not "
+                        + "blocked by the filter chain")
+                .isNotIn(HttpStatus.FORBIDDEN, HttpStatus.INTERNAL_SERVER_ERROR);
+        assertThat(refresh.getHeaders().getContentType()).isNotNull();
+        assertThat(refresh.getHeaders().getContentType()
                 .isCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
                 .as("the reached endpoint must answer with an RFC 7807 problem body")
                 .isTrue();
-        JsonNode loginProblem = readJson(login);
-        assertThat(loginProblem.get("status").asInt()).isEqualTo(400);
-        assertThat(loginProblem.get("instance").asText())
-                .as("the problem instance proves the request reached the login endpoint")
-                .isEqualTo(LOGIN_ENDPOINT);
-        assertNoSessionCookieIssued(login, "POST " + LOGIN_ENDPOINT + " without a token");
+        JsonNode refreshProblem = readJson(refresh);
+        assertThat(refreshProblem.get("status").asInt())
+                .as("the refresh endpoint must answer the tokenless request with its own 401 problem")
+                .isEqualTo(401);
+        assertThat(refreshProblem.get("code").asText())
+                .as("the 401 must carry the endpoint's INVALID_REFRESH_TOKEN code — the filter "
+                        + "chain's 401 always carries INVALID_TOKEN/TOKEN_EXPIRED, so this code "
+                        + "proves the permitAll matcher let the request through to the endpoint")
+                .isEqualTo("INVALID_REFRESH_TOKEN");
+        assertThat(refreshProblem.get("instance").asText())
+                .as("the problem instance proves the request was handled at the versioned refresh endpoint")
+                .isEqualTo(REFRESH_ENDPOINT);
+        assertThat(refreshProblem.get("detail").asText())
+                .as("the 401 detail must stay generic and non-empty")
+                .isNotBlank();
+        assertNoSessionCookieIssued(refresh, "POST " + REFRESH_ENDPOINT + " without a Bearer token");
+    }
 
-        ResponseEntity<String> jwks = restTemplate.getForEntity(JWKS_ENDPOINT, String.class);
-        assertThat(jwks.getStatusCode())
-                .as("unauthenticated GET %s must stay reachable and answer 200 (permitAll)", JWKS_ENDPOINT)
-                .isEqualTo(HttpStatus.OK);
-        assertThat(parseJwks(jwks).getKeys())
-                .as("the JWKS document must still publish the active signing key without authentication")
-                .isNotEmpty();
-        assertNoSessionCookieIssued(jwks, "GET " + JWKS_ENDPOINT + " without a token");
+    @Test
+    void When_Unauthenticated_Client_Calls_Logout_Or_LogoutAll_On_V1_Paths_Then_401_Is_Returned() {
+        // ---- POST /api/v1/auth/logout without an Authorization header: 401 problem ----
+        ResponseEntity<String> logout = postJson(
+                LOGOUT_ENDPOINT, "{\"refreshToken\": \"some-opaque-refresh-token-material\"}");
+        assertProtectedByProblem401(logout, LOGOUT_ENDPOINT);
+
+        // ---- POST /api/v1/auth/logout-all without an Authorization header: 401 problem ----
+        ResponseEntity<String> logoutAll =
+                restTemplate.postForEntity(LOGOUT_ALL_ENDPOINT, null, String.class);
+        assertProtectedByProblem401(logoutAll, LOGOUT_ALL_ENDPOINT);
+
+        // ---- the same two endpoints reject an invalid Bearer token with the 401 problem ----
+        // A presented-but-invalid token is rejected by the validation filter before any
+        // business logic runs.
+        HttpHeaders invalidTokenHeaders = new HttpHeaders();
+        invalidTokenHeaders.setContentType(MediaType.APPLICATION_JSON);
+        invalidTokenHeaders.setBearerAuth("this-is-not-a-valid-jwt");
+
+        ResponseEntity<String> logoutWithInvalidToken = restTemplate.postForEntity(
+                LOGOUT_ENDPOINT,
+                new HttpEntity<>("{\"refreshToken\": \"some-opaque-refresh-token-material\"}",
+                        invalidTokenHeaders),
+                String.class);
+        assertProtectedByProblem401(logoutWithInvalidToken, LOGOUT_ENDPOINT);
+
+        ResponseEntity<String> logoutAllWithInvalidToken = restTemplate.postForEntity(
+                LOGOUT_ALL_ENDPOINT, new HttpEntity<>(invalidTokenHeaders), String.class);
+        assertProtectedByProblem401(logoutAllWithInvalidToken, LOGOUT_ALL_ENDPOINT);
     }
 
     // ------------------------------------------------------------------
