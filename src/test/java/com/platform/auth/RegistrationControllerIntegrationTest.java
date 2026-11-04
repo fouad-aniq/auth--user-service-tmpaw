@@ -2,6 +2,7 @@ package com.platform.auth;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -12,6 +13,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -23,11 +25,14 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -40,12 +45,22 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * password hashing, atomic persistence of User + Credential, default
  * role/tier/status assignment, and non-enumerating duplicate handling backed
  * by the database unique index on the normalized email.</p>
+ *
+ * <p>API-versioning migration coverage: the registration workflow is served
+ * at the canonical versioned path /api/v1/auth/register with the SAME
+ * RegisterUserResponse schema and 201 status as before the migration, while
+ * the legacy unversioned path /api/auth/register no longer serves the
+ * workflow directly — it either answers 404 (aliases removed) or the chosen
+ * deprecation response (308 Permanent Redirect whose Location points at the
+ * canonical path, carrying the Deprecation, Sunset, and
+ * Link rel=successor-version signal headers per RFC 8594).</p>
  */
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class RegistrationControllerIntegrationTest {
 
     private static final String REGISTER_ENDPOINT = "/api/v1/auth/register";
+    private static final String LEGACY_REGISTER_ENDPOINT = "/api/auth/register";
 
     @Container
     private static final PostgreSQLContainer<?> POSTGRES =
@@ -79,6 +94,20 @@ class RegistrationControllerIntegrationTest {
 
     @Autowired
     private PasswordEncoder passwordEncoder;
+
+    /**
+     * Replaces the default JDK {@code HttpURLConnection} request factory with
+     * the {@code java.net.http}-based one. The modern client never follows
+     * redirects by default, so the legacy path's 308 Permanent Redirect is
+     * handed back to the test unchanged (its Location and deprecation headers
+     * stay observable); it also avoids the streaming-mode quirk of the legacy
+     * connection that refuses to deliver non-2xx responses to body-carrying
+     * POSTs.
+     */
+    @BeforeEach
+    void useNonStreamingNonRedirectingHttpClient() {
+        restTemplate.getRestTemplate().setRequestFactory(new JdkClientHttpRequestFactory());
+    }
 
     @Test
     void When_New_User_Registers_Then_Account_And_Credential_Are_Persisted_With_Defaults() throws Exception {
@@ -248,11 +277,158 @@ class RegistrationControllerIntegrationTest {
                 .hasMessageContaining("uq_users_email_normalized");
     }
 
+    @Test
+    void When_User_Registers_On_V1_Path_Then_201_Is_Returned_With_Same_Schema() throws Exception {
+        String submittedEmail = "V1.Schema@Example.COM";
+        String displayName = "Version One Tester";
+        String rawPassword = "M1gration-Pact-2026";
+
+        ResponseEntity<String> response = register(REGISTER_ENDPOINT, submittedEmail, displayName, rawPassword);
+
+        // ---- the versioned path serves registration with the unchanged status code ----
+        assertThat(response.getStatusCode())
+                .as("POST %s must still answer 201 Created after the path migration", REGISTER_ENDPOINT)
+                .isEqualTo(HttpStatus.CREATED);
+        assertThat(response.getHeaders().getContentType()).isNotNull();
+        assertThat(response.getHeaders().getContentType().isCompatibleWith(MediaType.APPLICATION_JSON))
+                .as("the success response must be JSON")
+                .isTrue();
+
+        JsonNode body = objectMapper.readTree(response.getBody());
+
+        // ---- the RegisterUserResponse schema is byte-for-byte the same contract ----
+        Set<String> fieldNames = new HashSet<>();
+        body.fieldNames().forEachRemaining(fieldNames::add);
+        assertThat(fieldNames)
+                .as("the response schema must be exactly the pre-migration RegisterUserResponse fields")
+                .containsExactlyInAnyOrder("userId", "email", "displayName", "status", "tier",
+                        "roles", "createdAt");
+
+        UUID userId = UUID.fromString(body.get("userId").asText());
+        assertThat(body.get("email").asText())
+                .as("the response email must be the normalized (lowercase) address")
+                .isEqualTo("v1.schema@example.com");
+        assertThat(body.get("displayName").asText()).isEqualTo(displayName);
+        assertThat(body.get("status").asText()).isEqualTo("PENDING_VERIFICATION");
+        assertThat(body.get("tier").asText()).isEqualTo("FREE");
+
+        JsonNode roles = body.get("roles");
+        assertThat(roles).isNotNull();
+        assertThat(roles.isArray()).isTrue();
+        Set<String> roleNames = new HashSet<>();
+        for (JsonNode role : roles) {
+            roleNames.add(role.asText());
+        }
+        assertThat(roleNames)
+                .as("the roles field must carry exactly the default USER role")
+                .containsExactly("USER");
+
+        Instant createdAt = Instant.parse(body.get("createdAt").asText());
+        Instant now = Instant.now();
+        assertThat(createdAt)
+                .as("createdAt must be a parseable ISO-8601 instant stamped at registration time")
+                .isAfter(now.minusSeconds(300))
+                .isBefore(now.plusSeconds(300));
+
+        assertThat(response.getBody()).doesNotContain(rawPassword);
+        assertThat(response.getBody().toLowerCase())
+                .doesNotContain("passwordhash")
+                .doesNotContain("password_hash");
+
+        // ---- the migration moved the endpoint, not the behaviour: the same rows land ----
+        Integer userCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM auth_schema.users WHERE id = ? AND LOWER(email) = ?",
+                Integer.class, userId, "v1.schema@example.com");
+        assertThat(userCount)
+                .as("the registration served on the v1 path must persist exactly one users row")
+                .isEqualTo(1);
+
+        Integer credentialCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM auth_schema.credentials WHERE user_id = ?",
+                Integer.class, userId);
+        assertThat(credentialCount)
+                .as("the registration served on the v1 path must persist the credential row atomically")
+                .isEqualTo(1);
+
+        String storedRole = jdbcTemplate.queryForObject(
+                "SELECT role_name FROM auth_schema.user_roles WHERE user_id = ?",
+                String.class, userId);
+        assertThat(storedRole)
+                .as("the default USER role must be granted exactly as before the migration")
+                .isEqualTo("USER");
+    }
+
+    @Test
+    void When_User_Registers_On_Legacy_Path_Then_404_Or_Deprecation_Response_Is_Returned() throws Exception {
+        String submittedEmail = "Legacy.Call@Example.com";
+        String displayName = "Legacy Path Caller";
+        String rawPassword = "Deprec4ted-R0ute!";
+
+        ResponseEntity<String> response =
+                register(LEGACY_REGISTER_ENDPOINT, submittedEmail, displayName, rawPassword);
+
+        // ---- the legacy path no longer serves the registration workflow directly ----
+        assertThat(response.getStatusCode())
+                .as("POST %s must no longer serve registration: either 404 (aliases removed) "
+                        + "or the 308 deprecation redirect", LEGACY_REGISTER_ENDPOINT)
+                .isIn(HttpStatus.NOT_FOUND, HttpStatus.PERMANENT_REDIRECT);
+
+        if (response.getStatusCode() == HttpStatus.PERMANENT_REDIRECT) {
+            // ---- chosen strategy: permanent redirect to the canonical v1 path ----
+            assertThat(response.getHeaders().getFirst(HttpHeaders.LOCATION))
+                    .as("the redirect Location must point at the canonical versioned endpoint")
+                    .isEqualTo(REGISTER_ENDPOINT);
+
+            assertThat(response.getHeaders().getFirst("Deprecation"))
+                    .as("the redirect must announce deprecation via the Deprecation header")
+                    .isEqualTo("true");
+
+            String sunset = response.getHeaders().getFirst("Sunset");
+            assertThat(sunset)
+                    .as("the redirect must announce the removal date via the Sunset header")
+                    .isNotBlank();
+            assertThatCode(() -> ZonedDateTime.parse(sunset, DateTimeFormatter.RFC_1123_DATE_TIME))
+                    .as("the Sunset header must be an RFC 8594 IMF-fixdate HTTP date")
+                    .doesNotThrowAnyException();
+
+            assertThat(response.getHeaders().getFirst(HttpHeaders.LINK))
+                    .as("the redirect must link to the successor version per RFC 8594")
+                    .contains("<" + REGISTER_ENDPOINT + ">")
+                    .contains("rel=\"successor-version\"");
+        }
+
+        // ---- no account representation may be served from the legacy path ----
+        String body = response.getBody();
+        assertThat(body == null || body.isBlank())
+                .as("the legacy path must not answer with the RegisterUserResponse body")
+                .isTrue();
+
+        // ---- and the registration workflow must not have run: no rows persisted ----
+        Integer userCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM auth_schema.users WHERE LOWER(email) = ?",
+                Integer.class, "legacy.call@example.com");
+        assertThat(userCount)
+                .as("the legacy path must not persist a user for the submitted payload")
+                .isZero();
+
+        Integer credentialCount = jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM auth_schema.credentials WHERE user_id IN "
+                        + "(SELECT id FROM auth_schema.users WHERE LOWER(email) = ?)",
+                Integer.class, "legacy.call@example.com");
+        assertThat(credentialCount)
+                .as("the legacy path must not persist a credential for the submitted payload")
+                .isZero();
+    }
+
     private ResponseEntity<String> register(String email, String displayName, String password) {
+        return register(REGISTER_ENDPOINT, email, displayName, password);
+    }
+
+    private ResponseEntity<String> register(String endpoint, String email, String displayName, String password) {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
         String payload = "{\"email\": \"" + email + "\", \"displayName\": \"" + displayName
                 + "\", \"password\": \"" + password + "\"}";
-        return restTemplate.postForEntity(REGISTER_ENDPOINT, new HttpEntity<>(payload, headers), String.class);
+        return restTemplate.postForEntity(endpoint, new HttpEntity<>(payload, headers), String.class);
     }
 }
