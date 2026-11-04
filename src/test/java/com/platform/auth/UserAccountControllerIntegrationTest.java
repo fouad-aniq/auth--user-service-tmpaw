@@ -49,8 +49,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * End-to-end integration test for the admin account-lifecycle endpoints —
- * GET /api/v1/users, GET /api/v1/users/{userId}, and
- * PATCH /api/v1/users/{userId}/status — against real PostgreSQL and Redis
+ * GET /api/v1/users, GET /api/v1/users/{userId},
+ * PATCH /api/v1/users/{userId}/status, and
+ * PATCH /api/v1/users/{userId}/tier — against real PostgreSQL and Redis
  * (Testcontainers).
  *
  * <p>Boots the complete application (web server, JPA, Flyway migrations,
@@ -83,7 +84,17 @@ import static org.assertj.core.api.Assertions.assertThat;
  *       modification is rejected with 409 CONCURRENT_MODIFICATION under the
  *       optimistic-lock {@code version} column (deterministically reproduced
  *       by holding the row lock of a competing editor until the PATCH is
- *       mid-flight, then committing the competing edit).</li>
+ *       mid-flight, then committing the competing edit);</li>
+ *   <li>tier assignment — PATCH .../tier with {@code tiers:assign} returns
+ *       the updated safe representation, persists the new tier with the
+ *       acting principal (changedBy) and timestamp (changedAt), and a tier
+ *       change racing a concurrent aggregate modification is rejected with
+ *       409 CONCURRENT_MODIFICATION under the optimistic-lock
+ *       {@code version} column;</li>
+ *   <li>tier rejections — a no-op tier change (same tier) is rejected with
+ *       the stable 409 TIER_UNCHANGED problem and never writes, and an
+ *       unrecognized tier value is rejected with the stable 400 INVALID_TIER
+ *       problem; both render the RFC 7807 contract.</li>
  * </ul>
  */
 @Testcontainers
@@ -617,6 +628,216 @@ class UserAccountControllerIntegrationTest {
         assertThat(concurrentRow.get("changed_at")).isNull();
     }
 
+    @Test
+    void When_Admin_Assigns_New_Tier_Then_Account_Is_Updated_And_Safe_Representation_Is_Returned()
+            throws Exception {
+        String marker = "uatier-" + UUID.randomUUID().toString().substring(0, 8);
+        String targetPassword = "T1er-Target-Password!";
+        Instant createdAt = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+
+        UUID adminId = seedUser("admin." + marker + "@example.com", "Root Admin",
+                "Adm1n-Caller-Secret!", "ACTIVE", "FREE", createdAt, "USER", "ADMIN");
+        UUID targetId = seedUser("target." + marker + "@example.com", "Target Client",
+                targetPassword, "ACTIVE", "FREE", createdAt, "USER");
+        UUID concurrentId = seedUser("concurrent." + marker + "@example.com", "Concurrent Casey",
+                targetPassword, "ACTIVE", "FREE", createdAt, "USER");
+
+        String adminAccessToken = issueAccessToken
+                .issue(adminId.toString(), List.of("USER", "ADMIN"), "FREE").value();
+        String targetSelfToken = issueAccessToken
+                .issue(targetId.toString(), List.of("USER"), "FREE").value();
+
+        String tierEndpoint = USERS_ENDPOINT + "/" + targetId + "/tier";
+
+        // ---- RBAC on the tier endpoint: the target itself lacks
+        // tiers:assign and must not be able to change anyone's tier ----
+        ResponseEntity<String> targetSelfPatch = patchTier(targetId, "PRO", targetSelfToken);
+        assertProblem(targetSelfPatch, HttpStatus.FORBIDDEN, "INSUFFICIENT_PERMISSION",
+                tierEndpoint);
+        assertThat(readTree(targetSelfPatch).get("detail").asText().toLowerCase(Locale.ROOT))
+                .as("the 403 detail must never hint at the required permission")
+                .doesNotContain("tiers:assign");
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT tier FROM auth_schema.users WHERE id = ?", String.class, targetId))
+                .as("a denied caller must not change any state")
+                .isEqualTo("FREE");
+
+        // ---- unauthenticated callers never reach the use case ----
+        HttpHeaders anonymousHeaders = new HttpHeaders();
+        anonymousHeaders.setContentType(MediaType.APPLICATION_JSON);
+        ResponseEntity<String> anonymousPatch = restTemplate.exchange(
+                tierEndpoint, HttpMethod.PATCH,
+                new HttpEntity<>("{\"tier\": \"PRO\"}", anonymousHeaders), String.class);
+        assertProblem(anonymousPatch, HttpStatus.UNAUTHORIZED, "INVALID_TOKEN", tierEndpoint);
+
+        // ---- PATCH FREE -> PRO by the admin: 200 with the updated safe
+        // representation ----
+        Instant requestStartedAt = Instant.now();
+        ResponseEntity<String> assigned = patchTier(targetId, "PRO", adminAccessToken);
+        Instant responseReceivedAt = Instant.now();
+
+        assertThat(assigned.getStatusCode())
+                .as("a tier assignment applied by an admin with tiers:assign must return 200")
+                .isEqualTo(HttpStatus.OK);
+        assertThat(assigned.getHeaders().getContentType()).isNotNull();
+        assertThat(assigned.getHeaders().getContentType().isCompatibleWith(MediaType.APPLICATION_JSON))
+                .as("the tier-change response must be JSON")
+                .isTrue();
+
+        JsonNode assignedBody = readTree(assigned);
+        assertSafeAccountShape(assignedBody, assigned.getBody());
+        assertThat(assignedBody.get("userId").asText()).isEqualTo(targetId.toString());
+        assertThat(assignedBody.get("email").asText()).isEqualTo("target." + marker + "@example.com");
+        assertThat(assignedBody.get("displayName").asText()).isEqualTo("Target Client");
+        assertThat(assignedBody.get("status").asText()).isEqualTo("ACTIVE");
+        assertThat(assignedBody.get("tier").asText())
+                .as("the response must carry the updated tier")
+                .isEqualTo("PRO");
+        assertThat(elementsOf(assignedBody.get("roles"))).containsExactly("USER");
+        assertThat(Instant.parse(assignedBody.get("createdAt").asText())).isEqualTo(createdAt);
+        assertThat(assignedBody.get("lastLoginAt").isNull())
+                .as("the never-logged-in target must carry a null lastLoginAt")
+                .isTrue();
+
+        // ---- the representation must never leak the stored credential ----
+        String targetCredentialHash = jdbcTemplate.queryForObject(
+                "SELECT password_hash FROM auth_schema.credentials WHERE user_id = ?",
+                String.class, targetId);
+        assertThat(targetCredentialHash).isNotBlank();
+        assertThat(assigned.getBody())
+                .as("the tier-change response must never leak the stored password hash")
+                .doesNotContain(targetCredentialHash)
+                .doesNotContain(targetPassword);
+
+        // ---- database: the new tier persisted with the audit trail ----
+        var usersRow = jdbcTemplate.queryForMap(
+                "SELECT tier, changed_by, changed_at FROM auth_schema.users WHERE id = ?", targetId);
+        assertThat(usersRow.get("tier"))
+                .as("the tier assignment must be persisted")
+                .isEqualTo("PRO");
+        assertThat(usersRow.get("changed_by"))
+                .as("the acting admin principal must be recorded for the audit trail")
+                .isEqualTo(adminId.toString());
+        Instant changedAt = ((Timestamp) usersRow.get("changed_at")).toInstant();
+        assertThat(changedAt)
+                .as("the tier-change timestamp must be recorded within the request window")
+                .isAfter(requestStartedAt.minusSeconds(5))
+                .isBefore(responseReceivedAt.plusSeconds(5));
+
+        // ---- the persisted state is visible through the inspect endpoint ----
+        ResponseEntity<String> inspected = getWithBearer(
+                USERS_ENDPOINT + "/" + targetId, adminAccessToken);
+        assertThat(inspected.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(readTree(inspected).get("tier").asText()).isEqualTo("PRO");
+
+        // ---- concurrent modification: a competing editor commits a new
+        // aggregate version while the tier PATCH is in flight ----
+        String concurrentTierEndpoint = USERS_ENDPOINT + "/" + concurrentId + "/tier";
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try (Connection competingEditor = dataSource.getConnection()) {
+            competingEditor.setAutoCommit(false);
+            try (PreparedStatement competingUpdate = competingEditor.prepareStatement(
+                    "UPDATE auth_schema.users SET display_name = ?, version = version + 1 "
+                            + "WHERE id = ?")) {
+                competingUpdate.setString(1, "Concurrent Editor");
+                competingUpdate.setObject(2, concurrentId);
+                assertThat(competingUpdate.executeUpdate())
+                        .as("the competing editor must hold the row lock of an uncommitted write")
+                        .isEqualTo(1);
+            }
+
+            // The PATCH loads the still-committed version, applies the tier
+            // change in memory, and then blocks on the row lock at flush.
+            Future<ResponseEntity<String>> racingPatch = executor.submit(
+                    () -> patchTier(concurrentId, "PRO", adminAccessToken));
+
+            awaitRowLockWaiter();
+
+            // The competing edit commits and releases the lock; the in-flight
+            // PATCH now flushes its UPDATE against a bumped version.
+            competingEditor.commit();
+
+            ResponseEntity<String> conflict = racingPatch.get(30, TimeUnit.SECONDS);
+            assertProblem(conflict, HttpStatus.CONFLICT, "CONCURRENT_MODIFICATION",
+                    concurrentTierEndpoint);
+        } finally {
+            executor.shutdownNow();
+        }
+
+        var concurrentRow = jdbcTemplate.queryForMap(
+                "SELECT tier, display_name, version, changed_by, changed_at "
+                        + "FROM auth_schema.users WHERE id = ?", concurrentId);
+        assertThat(concurrentRow.get("tier"))
+                .as("the losing PATCH must not apply its tier change")
+                .isEqualTo("FREE");
+        assertThat(concurrentRow.get("display_name"))
+                .as("the competing editor's write must survive")
+                .isEqualTo("Concurrent Editor");
+        assertThat(((Number) concurrentRow.get("version")).longValue())
+                .as("the optimistic-lock version must reflect exactly the competing edit")
+                .isEqualTo(1L);
+        assertThat(concurrentRow.get("changed_by"))
+                .as("the rejected PATCH must not record an audit trail")
+                .isNull();
+        assertThat(concurrentRow.get("changed_at")).isNull();
+    }
+
+    @Test
+    void When_Admin_Assigns_Same_Tier_Or_Invalid_Tier_Then_Stable_Error_Codes_Are_Returned()
+            throws Exception {
+        String marker = "uatier-" + UUID.randomUUID().toString().substring(0, 8);
+        String targetPassword = "T1er-Noop-Password!";
+        Instant createdAt = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+
+        UUID adminId = seedUser("admin." + marker + "@example.com", "Root Admin",
+                "Adm1n-Caller-Secret!", "ACTIVE", "FREE", createdAt, "USER", "ADMIN");
+        UUID targetId = seedUser("target." + marker + "@example.com", "Target Client",
+                targetPassword, "ACTIVE", "FREE", createdAt, "USER");
+
+        String adminAccessToken = issueAccessToken
+                .issue(adminId.toString(), List.of("USER", "ADMIN"), "FREE").value();
+
+        String tierEndpoint = USERS_ENDPOINT + "/" + targetId + "/tier";
+
+        // ---- no-op change: PATCH with the CURRENT tier -> 409 TIER_UNCHANGED ----
+        ResponseEntity<String> noopPatch = patchTier(targetId, "FREE", adminAccessToken);
+        assertProblem(noopPatch, HttpStatus.CONFLICT, "TIER_UNCHANGED", tierEndpoint);
+
+        // ---- the no-op change must not write anything ----
+        var noopRow = jdbcTemplate.queryForMap(
+                "SELECT tier, changed_by, changed_at, version FROM auth_schema.users WHERE id = ?",
+                targetId);
+        assertThat(noopRow.get("tier"))
+                .as("a rejected no-op tier change must leave the tier untouched")
+                .isEqualTo("FREE");
+        assertThat(noopRow.get("changed_by"))
+                .as("a rejected no-op tier change must not record an audit trail")
+                .isNull();
+        assertThat(noopRow.get("changed_at")).isNull();
+        assertThat(((Number) noopRow.get("version")).longValue())
+                .as("a rejected no-op tier change must not bump the aggregate version")
+                .isZero();
+
+        // ---- invalid tier: an unrecognized value -> 400 INVALID_TIER ----
+        ResponseEntity<String> invalidPatch = patchTier(targetId, "ULTRA", adminAccessToken);
+        assertProblem(invalidPatch, HttpStatus.BAD_REQUEST, "INVALID_TIER", tierEndpoint);
+
+        // ---- the invalid change must not write anything either ----
+        var invalidRow = jdbcTemplate.queryForMap(
+                "SELECT tier, changed_by, changed_at, version FROM auth_schema.users WHERE id = ?",
+                targetId);
+        assertThat(invalidRow.get("tier"))
+                .as("a rejected invalid tier change must leave the tier untouched")
+                .isEqualTo("FREE");
+        assertThat(invalidRow.get("changed_by"))
+                .as("a rejected invalid tier change must not record an audit trail")
+                .isNull();
+        assertThat(invalidRow.get("changed_at")).isNull();
+        assertThat(((Number) invalidRow.get("version")).longValue())
+                .as("a rejected invalid tier change must not bump the aggregate version")
+                .isZero();
+    }
+
     // ------------------------------------------------------------------
     // Seeding helpers (directly persisted rows, real database state)
     // ------------------------------------------------------------------
@@ -681,6 +902,19 @@ class UserAccountControllerIntegrationTest {
         headers.setBearerAuth(accessToken);
         String payload = "{\"status\": \"" + targetStatus + "\"}";
         return restTemplate.exchange(USERS_ENDPOINT + "/" + userId + "/status",
+                HttpMethod.PATCH, new HttpEntity<>(payload, headers), String.class);
+    }
+
+    /**
+     * PATCH /api/v1/users/{userId}/tier with an authenticated bearer token
+     * and the target tier payload.
+     */
+    private ResponseEntity<String> patchTier(UUID userId, String targetTier, String accessToken) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.setBearerAuth(accessToken);
+        String payload = "{\"tier\": \"" + targetTier + "\"}";
+        return restTemplate.exchange(USERS_ENDPOINT + "/" + userId + "/tier",
                 HttpMethod.PATCH, new HttpEntity<>(payload, headers), String.class);
     }
 

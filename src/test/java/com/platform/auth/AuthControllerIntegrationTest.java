@@ -82,7 +82,13 @@ import static org.assertj.core.api.Assertions.within;
  *       {@code session:revoked:{userId}} marker in Redis with the 15-minute
  *       max access-token lifetime TTL, rejection of pre-logout access tokens
  *       by the validation filter, and 401s for subsequent refreshes from any
- *       device.</li>
+ *       device;</li>
+ *   <li>tier propagation — after an admin PATCH /api/v1/users/{userId}/tier
+ *       changes the account's tier, every newly issued access token (on
+ *       refresh AND on login) carries the CURRENT tier claim; the token
+ *       contract itself is unchanged (RS256, sub, roles, tier, iat, exp,
+ *       jti), only the populated value reflects the current account
+ *       state.</li>
  * </ul>
  */
 @Testcontainers
@@ -94,6 +100,7 @@ class AuthControllerIntegrationTest {
     private static final String LOGOUT_ALL_ENDPOINT = "/api/auth/logout-all";
     private static final String JWKS_ENDPOINT = "/.well-known/jwks.json";
     private static final String PROTECTED_WHOAMI_ENDPOINT = "/api/users/me";
+    private static final String USERS_ENDPOINT = "/api/v1/users";
 
     /** Redis key prefix of the access-token blacklist consulted by the validation filter. */
     private static final String BLACKLIST_KEY_PREFIX = "jwt:blacklist:";
@@ -745,22 +752,117 @@ class AuthControllerIntegrationTest {
         assertInvalidRefreshTokenProblem(refresh(postLogoutAccessToken, deviceTwoRefreshToken));
     }
 
+    @Test
+    void When_User_Tier_Is_Changed_Then_Next_Refresh_Returns_Access_Token_With_New_Tier_Claim()
+            throws Exception {
+        String targetEmail = "edsger.dijkstra@example.com";
+        String rawPassword = "Short3st-Path!";
+        UUID targetId = seedActiveUser(targetEmail, rawPassword, "FREE", "USER");
+        UUID adminId = seedActiveUser("barbara.liskov@example.com", "Abstr4ction-Principle!",
+                "FREE", "USER", "ADMIN");
+
+        String adminAccessToken = issueAccessToken
+                .issue(adminId.toString(), List.of("USER", "ADMIN"), "FREE").value();
+
+        // ---- baseline: a login-issued access token carries the tier at
+        // login time (FREE) ----
+        ResponseEntity<String> loginResponse = login(targetEmail, rawPassword);
+        assertThat(loginResponse.getStatusCode()).isEqualTo(HttpStatus.OK);
+        JsonNode loginBody = readTree(loginResponse);
+        String loginAccessToken = loginBody.get("accessToken").asText();
+        String refreshToken = loginBody.get("refreshToken").asText();
+
+        SignedJWT loginJwt = SignedJWT.parse(loginAccessToken);
+        assertThat(loginJwt.getHeader().getAlgorithm()).isEqualTo(JWSAlgorithm.RS256);
+        assertThat(loginJwt.getJWTClaimsSet().getSubject()).isEqualTo(targetId.toString());
+        assertThat(loginJwt.getJWTClaimsSet().getStringClaim("tier"))
+                .as("the login-issued access token must carry the tier at login time")
+                .isEqualTo("FREE");
+
+        // ---- an admin PATCHes the target's tier to PRO over the admin
+        // endpoint (the tier change does NOT touch the session family) ----
+        ResponseEntity<String> tierChange = patchTier(targetId, "PRO", adminAccessToken);
+        assertThat(tierChange.getStatusCode())
+                .as("the admin tier assignment must return 200 with the updated account")
+                .isEqualTo(HttpStatus.OK);
+        assertThat(readTree(tierChange).get("tier").asText()).isEqualTo("PRO");
+
+        // ---- the NEXT refresh mints an access token whose decoded tier
+        // claim equals the CURRENT account tier (PRO) ----
+        ResponseEntity<String> refreshResponse = refresh(loginAccessToken, refreshToken);
+        assertThat(refreshResponse.getStatusCode())
+                .as("the still-valid refresh token must be exchangeable after the tier change")
+                .isEqualTo(HttpStatus.OK);
+
+        JsonNode refreshBody = readTree(refreshResponse);
+        assertThat(refreshBody.get("tokenType").asText()).isEqualTo("Bearer");
+        assertThat(refreshBody.get("user").get("tier").asText())
+                .as("the refreshed principal metadata must report the current tier")
+                .isEqualTo("PRO");
+
+        String refreshedAccessToken = refreshBody.get("accessToken").asText();
+        SignedJWT refreshedJwt = SignedJWT.parse(refreshedAccessToken);
+        assertThat(refreshedJwt.getHeader().getAlgorithm())
+                .as("the token contract is unchanged: still RS256")
+                .isEqualTo(JWSAlgorithm.RS256);
+        JWTClaimsSet refreshedClaims = refreshedJwt.getJWTClaimsSet();
+        assertThat(refreshedClaims.getSubject())
+                .as("the token contract is unchanged: still the same subject")
+                .isEqualTo(targetId.toString());
+        assertThat(refreshedClaims.getStringClaim("tier"))
+                .as("the refreshed access token must carry the current tier claim")
+                .isEqualTo("PRO");
+        assertThat(refreshedClaims.getStringListClaim("roles"))
+                .as("the token contract is unchanged: still the granted roles")
+                .containsExactly("USER");
+        assertThat(refreshedClaims.getJWTID()).isNotBlank();
+        long lifetimeSeconds = Duration.between(
+                refreshedClaims.getIssueTime().toInstant(),
+                refreshedClaims.getExpirationTime().toInstant()).toSeconds();
+        assertThat(lifetimeSeconds)
+                .as("the token contract is unchanged: still the 900-second lifetime")
+                .isEqualTo(900L);
+
+        // ---- a fresh login also reflects the current account state ----
+        ResponseEntity<String> secondLogin = login(targetEmail, rawPassword);
+        assertThat(secondLogin.getStatusCode()).isEqualTo(HttpStatus.OK);
+        JsonNode secondLoginBody = readTree(secondLogin);
+        assertThat(secondLoginBody.get("user").get("tier").asText())
+                .as("the login principal metadata must report the current tier")
+                .isEqualTo("PRO");
+        assertThat(SignedJWT.parse(secondLoginBody.get("accessToken").asText())
+                .getJWTClaimsSet().getStringClaim("tier"))
+                .as("the freshly logged-in access token must carry the current tier claim")
+                .isEqualTo("PRO");
+    }
+
     /**
      * Seeds a directly-persisted ACTIVE user with an Argon2id credential and
      * the default USER role so the login flow under test runs against real
      * database state without going through the registration endpoint.
      */
     private UUID seedActiveUser(String email, String rawPassword) {
+        return seedActiveUser(email, rawPassword, "FREE", "USER");
+    }
+
+    /**
+     * Seeds a directly-persisted ACTIVE user with an Argon2id credential,
+     * the given commercial tier, and the given roles — used for callers that
+     * need more than the default USER role (e.g. tier-assigning ADMINs).
+     */
+    private UUID seedActiveUser(String email, String rawPassword, String tier, String... roles) {
         UUID userId = UUID.randomUUID();
         Instant now = Instant.now();
         jdbcTemplate.update(
                 "INSERT INTO auth_schema.users (id, email, display_name, status, tier, "
                         + "failed_login_attempts, locked_until, created_at, last_login_at, version) "
-                        + "VALUES (?, ?, ?, 'ACTIVE', 'FREE', 0, NULL, ?, NULL, 0)",
-                userId, email, "Seeded User", Timestamp.from(now));
-        jdbcTemplate.update(
-                "INSERT INTO auth_schema.user_roles (user_id, role_name) VALUES (?, 'USER')",
-                userId);
+                        + "VALUES (?, ?, ?, 'ACTIVE', ?, 0, NULL, ?, NULL, 0)",
+                userId, email, "Seeded User", tier, Timestamp.from(now));
+        for (String role : roles) {
+            jdbcTemplate.update(
+                    "INSERT INTO auth_schema.user_roles (user_id, role_name) VALUES (?, ?)",
+                    userId, role);
+        }
         jdbcTemplate.update(
                 "INSERT INTO auth_schema.credentials (id, user_id, password_hash, algorithm, updated_at) "
                         + "VALUES (?, ?, ?, 'ARGON2ID', ?)",
@@ -787,6 +889,20 @@ class AuthControllerIntegrationTest {
         String payload = "{\"refreshToken\": \"" + refreshToken + "\"}";
         return restTemplate.exchange(REFRESH_ENDPOINT, HttpMethod.POST,
                 new HttpEntity<>(payload, headers), String.class);
+    }
+
+    /**
+     * PATCH /api/v1/users/{userId}/tier with an authenticated bearer token and
+     * the target tier payload — the admin tier-assignment endpoint whose
+     * effect on newly issued tokens is under test.
+     */
+    private ResponseEntity<String> patchTier(UUID userId, String targetTier, String accessToken) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.APPLICATION_JSON);
+        headers.setBearerAuth(accessToken);
+        String payload = "{\"tier\": \"" + targetTier + "\"}";
+        return restTemplate.exchange(USERS_ENDPOINT + "/" + userId + "/tier",
+                HttpMethod.PATCH, new HttpEntity<>(payload, headers), String.class);
     }
 
     /**
